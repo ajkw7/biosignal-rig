@@ -1,0 +1,13 @@
+[package]
+name = "biosig-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "no_std, allocation-free DSP for cheap EMG/ECG/PPG rigs: filters, artefact rejection, QRS, SpO2"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+libm = "0.2"

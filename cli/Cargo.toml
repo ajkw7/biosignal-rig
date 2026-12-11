@@ -1,0 +1,12 @@
+[package]
+name = "biosig-cli"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "rig-cli"
+path = "src/main.rs"
+
+[dependencies]
+biosig-core = { path = "../core" }

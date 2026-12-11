@@ -1,0 +1,17 @@
+# Rust
+/target
+
+# C++ build artifacts
+cpp/rig_cli_cpp
+cpp/rig_cli_cpp.exe
+cpp/selftest
+cpp/selftest.exe
+*.o
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/

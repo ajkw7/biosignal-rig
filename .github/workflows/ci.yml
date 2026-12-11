@@ -1,0 +1,21 @@
+# NOTE: written alongside the code but never executed on GitHub (no access from the build sandbox);
+# the same steps are what `make test` runs locally.
+name: ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r python/requirements.txt
+      - run: make test
