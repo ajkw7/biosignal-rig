@@ -374,7 +374,7 @@ impl QrsDetector {
                 } else {
                     self.npki = 0.125 * pk + 0.875 * self.npki;
                     self.thr = self.npki + 0.25 * (self.spki - self.npki);
-                    if pk > 0.5 * self.thr && self.cand.map_or(true, |(_, v)| pk > v) {
+                    if pk > 0.5 * self.thr && self.cand.is_none_or(|(_, v)| pk > v) {
                         self.cand = Some((pk_idx, pk));
                     }
                 }
@@ -404,7 +404,7 @@ impl QrsDetector {
         }
         // release a pending beat once its post-R segment (plus ±2 lag samples) has been received
         if let Some(mut b) = self.pending {
-            if self.n - 1 >= b.index + self.post as i64 + 2 {
+            if self.n > b.index + self.post as i64 + 2 {
                 self.pending = None;
                 b.corr = self.beat_corr(b.index);
                 b.index = (b.index - self.comp).max(0); // undo the conditioning filter's delay (after corr, which needs the ring index)
@@ -493,7 +493,7 @@ pub(crate) mod tests {
         let (mut x, truth) = synth(fs, 60.0, 72.0);
         for (i, v) in x.iter_mut().enumerate() {
             let t = i as f32 / fs;
-            *v += 0.4 * libm::sinf(2.0 * 3.14159 * 50.0 * t) + 0.8 * libm::sinf(2.0 * 3.14159 * 0.25 * t);
+            *v += 0.4 * libm::sinf(2.0 * core::f32::consts::PI * 50.0 * t) + 0.8 * libm::sinf(2.0 * core::f32::consts::PI * 0.25 * t);
         }
         let mut f = EcgFilter::new(fs, 50.0);
         let mut d = QrsDetector::new(fs);

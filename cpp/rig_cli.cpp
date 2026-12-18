@@ -3,6 +3,7 @@
 //   rig_cli_cpp ecg --fs 360 [--mains 50] [--flat-pp 0.05] [--dump-filtered out.csv] FILE
 //   rig_cli_cpp emg --fs 1000 [--rest 2 --k 5] [--env-out env.csv] FILE
 //   rig_cli_cpp ppg --fs 100 [--finger-min 20000 --cal-a 110 --cal-b 25] FILE
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +36,7 @@ static bool parse_cols(const char* line, int c0, int c1, float* v0, float* v1) {
   while (*p) {
     char* e = nullptr;
     float val = strtof(p, &e);
-    if (e == p) return false;
+    if (e == p || !std::isfinite(val)) return false;
     if (col == c0) { *v0 = val; got0 = true; }
     if (col == c1) { *v1 = val; got1 = true; }
     p = e;
@@ -50,7 +51,7 @@ int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: rig_cli_cpp <ecg|emg|ppg> [options] FILE\n"); return 2; }
   const char* mode = argv[1];
   float fs = arg_f(argc, argv, "--fs", 250.0f);
-  if (fs < 1.0f) { fprintf(stderr, "error: --fs must be >= 1.0\n"); return 2; }
+  if (!std::isfinite(fs) || fs < 1.0f) { fprintf(stderr, "error: --fs must be >= 1.0\n"); return 2; }
   float mains = arg_f(argc, argv, "--mains", 50.0f);
   FILE* f = fopen(argv[argc - 1], "r");
   if (!f) { perror("open"); return 2; }
