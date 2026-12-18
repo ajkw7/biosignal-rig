@@ -10,8 +10,20 @@ def match_beats(truth: np.ndarray, det: np.ndarray, tol: int):
     used = np.zeros(len(det), bool)
     pairs, fn = [], []
     for t in truth:
-        j = np.searchsorted(det, t)
-        cand = [k for k in (j - 1, j) if 0 <= k < len(det) and not used[k] and abs(det[k] - t) <= tol]
+        j = int(np.searchsorted(det, t))
+        cand = []
+        l = j - 1
+        while l >= 0 and t - det[l] <= tol:
+            if not used[l]:
+                cand.append(l)
+                break
+            l -= 1
+        r = j
+        while r < len(det) and det[r] - t <= tol:
+            if not used[r]:
+                cand.append(r)
+                break
+            r += 1
         if cand:
             k = min(cand, key=lambda k: abs(det[k] - t))
             used[k] = True

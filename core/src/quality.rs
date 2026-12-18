@@ -300,13 +300,13 @@ mod tests {
 
     #[test]
     fn clean_slow_signal_is_good() {
-        let r = run(cfg(), |i| sinf(2.0 * 3.14159 * 1.2 * i as f32 / 250.0), 5);
+        let r = run(cfg(), |i| sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0), 5);
         assert!(r.iter().all(|w| w.is_good()), "{:?}", r);
     }
 
     #[test]
     fn mains_flagged() {
-        let r = run(cfg(), |i| 0.2 * sinf(2.0 * 3.14159 * 1.2 * i as f32 / 250.0) + 0.5 * sinf(2.0 * 3.14159 * 50.0 * i as f32 / 250.0), 3);
+        let r = run(cfg(), |i| 0.2 * sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0) + 0.5 * sinf(2.0 * core::f32::consts::PI * 50.0 * i as f32 / 250.0), 3);
         assert!(r.iter().all(|w| w.flags & flags::MAINS != 0), "{:?}", r);
     }
 
@@ -320,7 +320,7 @@ mod tests {
     fn excursion_flagged_after_reference_established() {
         let r = run(cfg(), |i| {
             let a = if i >= 250 * 4 { 6.0 } else { 1.0 };
-            a * 0.3 * sinf(2.0 * 3.14159 * 1.2 * i as f32 / 250.0)
+            a * 0.3 * sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0)
         }, 6);
         assert!(r[0].is_good() && r[3].is_good());
         assert!(r[4].flags & flags::EXCURSION != 0, "{:?}", r[4]);
@@ -333,8 +333,8 @@ mod tests {
         let mut r0 = std::vec::Vec::new();
         let mut r1 = std::vec::Vec::new();
         for i in 0..1000 {
-            let x = 0.5 * sinf(2.0 * 3.14159 * 1.2 * i as f32 / 250.0)
-                + 0.05 * sinf(2.0 * 3.14159 * 50.0 * i as f32 / 250.0);
+            let x = 0.5 * sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0)
+                + 0.05 * sinf(2.0 * core::f32::consts::PI * 50.0 * i as f32 / 250.0);
             if let Some(w) = q0.push(x) { r0.push(w); }
             if let Some(w) = q1.push(x + 2048.0) { r1.push(w); }
         }
@@ -351,7 +351,7 @@ mod tests {
         let mut q = QualityMonitor::new(cfg());
         let mut rep = None;
         for i in 0..250 {
-            let x = 0.5 * sinf(2.0 * 3.14159 * 1.2 * i as f32 / 250.0);
+            let x = 0.5 * sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0);
             rep = q.push_with_leadoff(x, i == 100);
         }
         assert!(rep.unwrap().flags & flags::LEAD_OFF != 0);
@@ -361,9 +361,9 @@ mod tests {
     fn sub_rail_wander_flagged_as_motion_or_excursion() {
         let r = run(cfg(), |i| {
             let t = i as f32 / 250.0;
-            let base = 0.3 * sinf(2.0 * 3.14159 * 1.2 * t);
+            let base = 0.3 * sinf(2.0 * core::f32::consts::PI * 1.2 * t);
             if i >= 250 * 3 {
-                base + 1.2 * sinf(2.0 * 3.14159 * 0.4 * t)
+                base + 1.2 * sinf(2.0 * core::f32::consts::PI * 0.4 * t)
             } else {
                 base
             }

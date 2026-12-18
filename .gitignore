@@ -1,5 +1,7 @@
 # Rust
-/target
+/target/
+**/*.rs.bk
+*.pdb
 
 # C++ build artifacts
 cpp/rig_cli_cpp
@@ -7,6 +9,7 @@ cpp/rig_cli_cpp.exe
 cpp/selftest
 cpp/selftest.exe
 *.o
+*.obj
 
 # Python
 __pycache__/
@@ -14,4 +17,26 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .venv/
+venv/
+.coverage
+htmlcov/
+build/
+dist/
+*.whl
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment / logs
+.env
+.env.local
+*.log

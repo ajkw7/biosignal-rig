@@ -127,7 +127,7 @@ impl Args {
 }
 
 fn parse_line_col1(line: &str, col: usize) -> Option<f32> {
-    line.split(',').nth(col)?.trim().parse::<f32>().ok()
+    line.split(',').nth(col)?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 fn parse_line_col2(line: &str, c0: usize, c1: usize) -> Option<(f32, f32)> {
@@ -136,10 +136,10 @@ fn parse_line_col2(line: &str, c0: usize, c1: usize) -> Option<(f32, f32)> {
     let max_c = c0.max(c1);
     for (idx, field) in line.split(',').enumerate() {
         if idx == c0 {
-            v0 = field.trim().parse::<f32>().ok();
+            v0 = field.trim().parse::<f32>().ok().filter(|v| v.is_finite());
         }
         if idx == c1 {
-            v1 = field.trim().parse::<f32>().ok();
+            v1 = field.trim().parse::<f32>().ok().filter(|v| v.is_finite());
         }
         if idx >= max_c {
             break;
@@ -301,5 +301,21 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_parsers_reject_non_finite_values() {
+        assert_eq!(parse_line_col1("1.5,NaN", 0), Some(1.5));
+        assert_eq!(parse_line_col1("NaN", 0), None);
+        assert_eq!(parse_line_col1("inf", 0), None);
+        assert_eq!(parse_line_col1("-inf", 0), None);
+        assert_eq!(parse_line_col2("1.0,2.0", 0, 1), Some((1.0, 2.0)));
+        assert_eq!(parse_line_col2("1.0,NaN", 0, 1), None);
+        assert_eq!(parse_line_col2("inf,2.0", 0, 1), None);
     }
 }

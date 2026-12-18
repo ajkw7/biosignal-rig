@@ -175,7 +175,7 @@ mod tests {
     fn butter4_is_minus3db_at_cutoff() {
         let c = Cascade::<2>::butter4_lowpass(1000.0, 100.0);
         let g = c.sections[0].gain_at(1000.0, 100.0) * c.sections[1].gain_at(1000.0, 100.0);
-        assert!((g - 0.7071).abs() < 0.01, "gain {g}");
+        assert!((g - core::f32::consts::FRAC_1_SQRT_2).abs() < 0.01, "gain {g}");
     }
 
     #[test]

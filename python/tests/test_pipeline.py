@@ -256,3 +256,32 @@ def test_rig_cli_validation_and_ppg_columns(tmp_path):
     ev = rustcli.run("ppg", np.c_[t, red, ir], fs=100.0, red_col=1, ir_col=2)
     est = [e for e in ev if e["type"] == "estimate"]
     assert est and est[-1]["flags"] == 0 and abs(est[-1]["hr_bpm"] - 72.0) < 2.0
+
+
+def test_match_beats_scans_past_used_detections():
+    from biosig_rig.metrics import match_beats
+
+    pairs, fn, fp = match_beats(np.array([98, 99, 100]), np.array([100, 101, 102]), tol=10)
+    assert len(pairs) == 3 and len(fn) == 0 and len(fp) == 0
+
+
+def test_cli_skips_non_finite_csv_rows(tmp_path):
+    import json
+
+    rec = synth_ecg(fs=250, hr=75, secs=15, seed=1)
+    f = tmp_path / "nan_inf.csv"
+    lines = ["0.0\n"]
+    for i, v in enumerate(rec.x):
+        if i == 100:
+            lines.append("NaN\n")
+        elif i == 200:
+            lines.append("inf\n")
+        lines.append(f"{v:.9g}\n")
+    f.write_text("".join(lines))
+
+    for exe in [rustcli.BIN] + ([CPP] if CPP.exists() else []):
+        out = subprocess.run([str(exe), "ecg", "--fs", "250", "--flat-pp", "0.05", str(f)], capture_output=True, text=True, check=True).stdout
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        summary = [e for e in events if e["type"] == "summary"][-1]
+        assert summary["hr_bpm"] is not None and abs(summary["hr_bpm"] - 75.0) < 3.0
+        assert all(np.isfinite(w["rms"]) and np.isfinite(w["pp"]) for w in rustcli.quality(events))

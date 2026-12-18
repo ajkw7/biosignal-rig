@@ -2,7 +2,7 @@
 //!
 //! * `biquad`  – RBJ biquad filters (HP / LP / notch / band-pass) and cascades
 //! * `quality` – windowed artefact detector (flat-line, rail saturation, HF noise,
-//!               mains pickup, low-frequency motion, amplitude excursion)
+//!   mains pickup, low-frequency motion, amplitude excursion)
 //! * `ecg`     – ECG conditioning chain + streaming Pan-Tompkins-style QRS detector
 //! * `emg`     – EMG band-pass, notch, RMS envelope and onset detector
 //! * `ppg`     – MAX30102-style red/IR processing: HR, perfusion index, SpO2 (uncalibrated)
