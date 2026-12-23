@@ -3,6 +3,8 @@
     python -m biosig_rig.analyse_log run.csv --mode ecg --fs 250
 
 Input is the CSV written by log_serial.py: `t_us,value` (ecg/emg) or `t_us,red,ir` (ppg).
+The events log_serial.py wrote beside it (`run.csv.events`) are used if the file is there: lead-off in ecg mode, and the
+onsets the sketch reported or took back in emg mode.
 Timing problems (late ticks, serial drops) are reported before any DSP because they silently
 corrupt every filter downstream.
 """
@@ -30,6 +32,26 @@ def unwrap_t_us(t_us: np.ndarray) -> np.ndarray:
     return t
 
 
+def find_gaps(t: np.ndarray, fs: float, span: int = 8) -> tuple[np.ndarray, np.ndarray]:
+    """Where samples are missing: rows `i` with a gap between `i` and `i + 1`, and how many are missing there.
+
+    `t` is in us, unwrapped. The firmware stamps the actual read, so one late read also makes a long interval, but
+    the reads after it are back on schedule. Missing samples delay every later read. The two are told apart by
+    comparing the earliest read, relative to a uniform schedule, among the `span` samples on each side.
+    """
+    period = 1e6 / fs
+    dt = np.diff(t) / period
+    lag = (t - t[0]) / period - np.arange(len(t))
+    rows, missing = [], []
+    for i in np.flatnonzero(dt > 1.5):
+        shift = lag[i + 1 : i + 1 + span].min() - lag[max(0, i + 1 - span) : i + 1].min()
+        n = min(int(np.round(shift)), int(np.round(dt[i] - 1)))
+        if n >= 1:
+            rows.append(i)
+            missing.append(n)
+    return np.array(rows, int), np.array(missing, int)
+
+
 def timing_report(t_us: np.ndarray, fs: float) -> dict:
     t = unwrap_t_us(t_us)
     if len(t) < 2:
@@ -43,17 +65,15 @@ def timing_report(t_us: np.ndarray, fs: float) -> dict:
             "worst_gap_ms": 0.0,
         }
     dt = np.diff(t) / 1e6
-    nominal = 1.0 / fs
-    gaps = dt > 1.5 * nominal
-    missing = int(np.round(dt[gaps] / nominal - 1).sum()) if gaps.any() else 0
+    gaps, missing = find_gaps(t, fs)
     med_dt = float(np.median(dt))
     return {
         "samples": int(len(t)),
         "duration_s": float((t[-1] - t[0]) / 1e6),
         "effective_fs": float(1.0 / med_dt) if med_dt > 0 else float(fs),
         "jitter_sd_us": float(dt.std() * 1e6),
-        "gaps": int(gaps.sum()),
-        "missing_samples_est": missing,
+        "gaps": len(gaps),
+        "missing_samples_est": int(missing.sum()),
         "worst_gap_ms": float(dt.max() * 1e3),
     }
 
@@ -90,6 +110,22 @@ def _apply_leadoff_events(events_path: str, t_us: np.ndarray, flags: np.ndarray,
             flags[w0 : w1 + 1] |= 64
 
 
+def device_onsets(text: str) -> tuple[list[int], list[int], list[int]]:
+    """(confirmed, retracted, unchecked) EMG onsets the sketch reported, from its `O,<index>` and `V,<index>,<0|1>` lines.
+
+    Unchecked ones have no verdict: the log ended first, or an older sketch that sends none wrote it."""
+    found, verdict = set(), {}
+    for line in text.splitlines():
+        parts = line.strip().split(",")
+        if parts[0] == "O" and len(parts) == 2 and parts[1].isdecimal():
+            found.add(int(parts[1]))
+        elif parts[0] == "V" and len(parts) == 3 and parts[1].isdecimal() and parts[2] in ("0", "1"):
+            verdict[int(parts[1])] = parts[2] == "1"
+            found.add(int(parts[1]))  # its O line may have been lost
+    return ([i for i in sorted(found) if verdict.get(i)], [i for i in sorted(found) if verdict.get(i) is False],
+            [i for i in sorted(found) if i not in verdict])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("log")
@@ -103,14 +139,23 @@ def main(argv=None):
     ap.add_argument("--rail-hi", type=float, default=4090)
     ap.add_argument("--cal-a", type=float, default=110.0)
     ap.add_argument("--cal-b", type=float, default=25.0)
-    ap.add_argument("--events", default=None, help="optional .events file with L,<t_us>,<0|1> lead-off transitions")
+    ap.add_argument("--events", default=None,
+                    help="file with the sketch's event lines: lead-off (L), onsets and their verdicts (O, V) (default: LOG.events, if it exists)")
+    ap.add_argument("--no-events", action="store_true", help="ignore LOG.events")
     a = ap.parse_args(argv)
+    if a.events and a.no_events:
+        ap.error("--events and --no-events exclude each other")
+    if a.events and not Path(a.events).is_file():
+        ap.error(f"no such events file: {a.events}")
+    events = None if a.no_events else a.events or f"{a.log}.events"
+    if events and not Path(events).is_file():
+        events = None
 
     d = np.loadtxt(a.log, delimiter=",", comments="#", ndmin=2)
     if d.size == 0:
         print("empty log")
         return
-    t, v = d[:, 0], d[:, 1:]
+    t, v = unwrap_t_us(d[:, 0]), d[:, 1:]
     tr = timing_report(t, a.fs)
     print("timing:", {k: (round(x, 3) if isinstance(x, float) else x) for k, x in tr.items()})
     if tr["gaps"] or abs(tr["effective_fs"] - a.fs) / a.fs > 0.02:
@@ -133,7 +178,10 @@ def main(argv=None):
         rail_hi=a.rail_hi - 2048,
         flat_pp=a.flat_pp if a.flat_pp is not None else (6 if a.mode == "ecg" else 4),
     )
-    ev = rustcli.run(a.mode, x, **kw)
+    ev = rustcli.run(a.mode, x, **kw, **({"onsets": "checked"} if a.mode == "emg" else {}))
+    if a.mode == "emg" and ev[-1]["threshold"] > 1e30:
+        print("WARNING: no window was good enough to learn the resting level from; onsets below are not checked for artefacts.")
+        ev = rustcli.run(a.mode, x, **kw)
     q = rustcli.quality(ev)
     win = max(1, int(a.fs))
     nwin = len(x) // win + 1
@@ -142,18 +190,18 @@ def main(argv=None):
         wi = w["start"] // win
         if wi < nwin:
             flags[wi] = w["flags"]
-    if len(t) >= 2:
-        dt = np.diff(unwrap_t_us(t)) / 1e6
-        for gi in np.flatnonzero(dt > 1.5 / a.fs):
-            wi = min(int(gi) // win, nwin - 1)
-            flags[wi] |= 16  # mark timing-gap window as MOTION
-    if a.events:
-        _apply_leadoff_events(a.events, t, flags, win)
+    gaps = find_gaps(t, a.fs)[0]
+    for gi in gaps:
+        wi = min(int(gi) // win, nwin - 1)
+        flags[wi] |= 16  # mark timing-gap window as MOTION
+    if events:
+        print(f"events: {events}")
+        _apply_leadoff_events(events, t, flags, win)
 
     bad_idx = np.flatnonzero(flags)
     print(f"quality: {len(bad_idx)}/{max(len(q), len(bad_idx))} one-second windows flagged")
     for wi in bad_idx[:20]:
-        print(f"  t={wi:7.1f}s  {rustcli.flag_names(int(flags[wi]))}")
+        print(f"  t={(t[min(wi * win, len(t) - 1)] - t[0]) / 1e6:7.1f}s  {rustcli.flag_names(int(flags[wi]))}")
     if a.mode == "ecg":
         beats = [e for e in ev if e["type"] == "beat"]
         b = np.array([e["index"] for e in beats], int)
@@ -161,8 +209,11 @@ def main(argv=None):
         kmask = gating.keep(a.policy, tb)  # hybrid: hard flags reject; other flags need corr>=0.9; else corr>=0.8
         # RR only between CONSECUTIVE detected beats that were both kept: an RR spanning a rejected beat is 2x too long
         both = kmask[1:] & kmask[:-1]
-        raw_rr = np.diff(b) / a.fs
-        valid_rr = both & (raw_rr > 0.3) & (raw_rr < 2.0)
+        # Beat indexes count logged rows, so times come from t_us. The R peak next to a gap may itself be missing
+        # or shifted by the filters, so an interval with a gap in it is not used at all.
+        raw_rr = np.diff(t[b]) / 1e6
+        no_gap = np.diff(np.searchsorted(gaps, b)) == 0
+        valid_rr = both & no_gap & (raw_rr > 0.3) & (raw_rr < 2.0)
         rr = raw_rr[valid_rr]
         print(f"beats: {len(b)} detected, {int(kmask.sum())} kept (policy '{a.policy}'), {len(rr)} usable RR intervals")
         if len(rr):
@@ -170,7 +221,18 @@ def main(argv=None):
             rmssd_str = f"{np.sqrt(np.mean(adj_diff ** 2)) * 1000:.0f} ms" if len(adj_diff) else "n/a"
             print(f"HR (gated): median {60 / np.median(rr):.1f} bpm; RMSSD {rmssd_str}")
     else:
-        print("onsets at s:", [round(e["index"] / a.fs, 2) for e in ev if e["type"] == "onset"])
+        def times(idx):
+            return [round(float(t[i] - t[0]) / 1e6, 2) for i in idx if i < len(t)]
+
+        standing, retracted = rustcli.onsets(ev)
+        print("onsets at s:", times(standing))
+        if retracted:
+            print("retracted as artefacts, at s:", times(retracted))
+        if events:
+            confirmed, retracted, unchecked = device_onsets(Path(events).read_text(encoding="utf-8", errors="ignore"))
+            print("on-device onsets at s:", times(sorted(confirmed + unchecked)))
+            if retracted:
+                print("retracted on the device, at s:", times(retracted))
 
 
 if __name__ == "__main__":

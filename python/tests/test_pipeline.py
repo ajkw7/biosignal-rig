@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +73,30 @@ def test_cpp_matches_rust_ecg_360hz(tmp_path):
 
 
 @pytest.mark.skipif(not CPP.exists(), reason="build cpp/rig_cli_cpp first")
+def test_cpp_matches_rust_on_tall_p_waves(tmp_path):
+    """Both ports hold back a weak beat, and drop it when a larger one shows it was a P wave."""
+    import json
+    fs = 360
+    rec = synth_ecg(fs=fs, secs=60, hr=60, seed=9, pvc_rate=0.1)
+    x, t = rec.x.copy(), np.arange(len(rec.x)) / fs
+    for k, r in enumerate(rec.r_idx):
+        if k % 3 == 0:
+            x[max(0, r - 60) : r + 60] *= 0.6
+        x += 0.28 * np.exp(-((t - r / fs + 0.21) ** 2) / (2 * 0.012**2))
+    ev_r = rustcli.run("ecg", x, fs=fs, flat_pp=0.05)
+    f = tmp_path / "p.csv"
+    np.savetxt(f, x, fmt="%.9g")
+    out = subprocess.run([str(CPP), "ecg", "--fs", str(fs), "--flat-pp", "0.05", str(f)], capture_output=True, text=True, check=True).stdout
+    ev_c = [json.loads(line) for line in out.splitlines() if line.strip()]
+    keys = ("index", "emitted_at", "searchback")
+    beats_r, beats_c = ([tuple(e[k] for k in keys) for e in ev if e["type"] == "beat"] for ev in (ev_r, ev_c))
+    assert beats_r == beats_c
+    assert max(b[1] - b[0] for b in beats_r) > 0.3 * fs, "some beat should have been held back"
+    s = beat_scores(rec.r_idx, rustcli.beats(ev_r), fs)
+    assert s["sensitivity"] > 0.98 and s["ppv"] > 0.98, s
+
+
+@pytest.mark.skipif(not CPP.exists(), reason="build cpp/rig_cli_cpp first")
 def test_cpp_matches_rust_emg_and_ppg(tmp_path):
     import json
     from biosig_rig.synth import synth_emg, synth_ppg
@@ -109,6 +134,42 @@ def test_cpp_matches_rust_emg_and_ppg(tmp_path):
         assert abs(a["pi_pct"] - b["pi_pct"]) < 0.02
 
 
+@pytest.mark.skipif(not CPP.exists(), reason="build cpp/rig_cli_cpp first")
+@pytest.mark.parametrize("onsets", ["checked", "confirmed"])
+def test_cpp_matches_rust_on_checked_emg_onsets(tmp_path, onsets):
+    import json
+    from biosig_rig.synth import synth_emg_event
+    seen = set()
+    for kind in ("burst", "mains", "rail", "flat"):
+        for start in (6.1, 6.55, 6.9):
+            x = synth_emg_event(kind, start, 1.5) - 2048
+            ev_r, env_r = rustcli.run("emg", x, dump=True, fs=1000, flat_pp=4, rail_lo=-2043, rail_hi=2042, onsets=onsets)
+            f, env = tmp_path / "x.csv", tmp_path / "env.csv"
+            np.savetxt(f, x, fmt="%.9g")
+            out = subprocess.run([str(CPP), "emg", "--fs", "1000", "--flat-pp", "4", "--rail-lo", "-2043", "--rail-hi", "2042",
+                                  "--onsets", onsets, "--env-out", str(env), str(f)], capture_output=True, text=True, check=True).stdout
+            ev_r, ev_c = ([e for e in ev if e["type"] in ("onset", "verdict")] for ev in (ev_r, map(json.loads, out.splitlines())))
+            assert ev_r == ev_c, (kind, start)
+            assert np.array_equal(env_r[:, 1], np.loadtxt(env, delimiter=",")[:, 1])
+            standing, retracted = rustcli.onsets(ev_r)
+            assert len(standing) == (kind == "burst") and len(retracted) == (kind == "flat" and onsets == "checked"), (kind, start)
+            seen |= {(e["type"], e.get("ok")) for e in ev_r}
+    assert ("verdict", True) in seen and (("verdict", False) in seen) == (onsets == "checked")
+
+
+def test_cli_onsets_option(tmp_path):
+    from biosig_rig.synth import synth_emg_event
+    x = synth_emg_event("flat", 6.6, 1.5) - 2048
+    f = tmp_path / "x.csv"
+    np.savetxt(f, x, fmt="%.9g")
+    for exe in [rustcli.BIN] + ([CPP] if CPP.exists() else []):
+        default, raw = (subprocess.run([str(exe), "emg", "--fs", "1000", *o, str(f)], capture_output=True, text=True, check=True).stdout
+                        for o in ([], ["--onsets", "raw"]))
+        assert default == raw and '"onset","index"' in raw and "verdict" not in raw and "emitted_at" not in raw
+        bad = subprocess.run([str(exe), "emg", "--fs", "1000", "--onsets", "x", str(f)], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--onsets" in bad.stderr
+
+
 def test_wfdb_loader_roundtrip(tmp_path):
     """The real-data path (MIT-BIH style WFDB record + annotations) works end to end on a locally written record."""
     wfdb = pytest.importorskip("wfdb")
@@ -117,6 +178,32 @@ def test_wfdb_loader_roundtrip(tmp_path):
     wfdb.wrann("999", "atr", sample=rec.r_idx, symbol=["N"] * len(rec.r_idx), write_dir=str(tmp_path))
     rows = validate.mitdb(str(tmp_path), ["999"])
     assert rows[0]["sensitivity"] > 0.99 and rows[0]["ppv"] > 0.99 and rows[0]["fs"] == 360
+
+
+def test_flutter_is_left_out_of_the_score_by_its_annotations(tmp_path):
+    """MIT-BIH marks no beats between `[` and `]`, so detections there are neither right nor wrong."""
+    wfdb = pytest.importorskip("wfdb")
+    rec = synth_ecg(fs=360, hr=70, secs=60, seed=5)
+    a, b = 20 * 360, 30 * 360  # the QRS complexes in here are annotated as flutter, not as beats
+    beats = rec.r_idx[(rec.r_idx < a) | (rec.r_idx > b)]
+    for name, marks in (("901", [(a, "["), (b, "]")]), ("902", [])):
+        ann = sorted([(int(i), "N") for i in beats] + marks)
+        wfdb.wrsamp(name, fs=360, units=["mV"], sig_name=["MLII"], p_signal=rec.x[:, None], fmt=["16"], write_dir=str(tmp_path))
+        wfdb.wrann(name, "atr", sample=np.array([i for i, _ in ann]), symbol=[s for _, s in ann], write_dir=str(tmp_path))
+    marked, unmarked = validate.mitdb(str(tmp_path), ["901", "902"])
+    assert marked["fp"] == 0 and marked["fn"] <= 1 and marked["flutter_excluded_s"] == 10
+    assert unmarked["fp"] >= 10 and unmarked["flutter_excluded_s"] == 0
+    assert marked["n_truth"] == unmarked["n_truth"]
+
+
+def test_flutter_segments_and_exclusion_edges():
+    assert validate.flutter_segments("N[!!]N[!", [1, 5, 6, 7, 8, 9, 20, 21]) == [(5, 8), (20, np.inf)]
+    truth, det = np.array([1000, 2000, 3000]), np.array([1000, 2010, 2100, 2200, 3000])
+    # A beat just before the episode still matches the detection just inside it.
+    s = beat_scores(truth, det, 100, skip_s=0, exclude=[(2005, 2500)])
+    assert (s["tp"], s["fn"], s["fp"]) == (3, 0, 0)
+    s = beat_scores(truth, det, 100, skip_s=0)
+    assert (s["tp"], s["fn"], s["fp"]) == (3, 0, 2)
 
 
 def test_analyse_log_reports_timing_gaps_and_hr(tmp_path, capsys):
@@ -228,6 +315,23 @@ def test_analyse_log_options_and_leadoff_events(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "LEAD_OFF" in out
 
+    # The file log_serial.py writes beside the log is found by itself, unless told otherwise.
+    args = [str(f), "--mode", "ecg", "--fs", "250", "--mains", "60"]
+    analyse_log.main(args)
+    assert capsys.readouterr().out == out
+    analyse_log.main([*args, "--no-events"])
+    assert "LEAD_OFF" not in capsys.readouterr().out
+    other = tmp_path / "other.events"
+    other.write_text("")
+    analyse_log.main([*args, "--events", str(other)])
+    assert "LEAD_OFF" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        analyse_log.main([*args, "--events", str(tmp_path / "missing.events")])
+    capsys.readouterr()
+    evf.unlink()
+    analyse_log.main(args)
+    assert "LEAD_OFF" not in capsys.readouterr().out
+
     # PPG with --cal-a / --cal-b
     red, ir = synth_ppg(fs=100.0, secs=20.0, hr=70.0, spo2=96.0)
     tp = np.arange(len(red), dtype=np.int64) * 10000
@@ -285,3 +389,327 @@ def test_cli_skips_non_finite_csv_rows(tmp_path):
         summary = [e for e in events if e["type"] == "summary"][-1]
         assert summary["hr_bpm"] is not None and abs(summary["hr_bpm"] - 75.0) < 3.0
         assert all(np.isfinite(w["rms"]) and np.isfinite(w["pp"]) for w in rustcli.quality(events))
+
+
+def _hr_rmssd(out):
+    return float(out.split("median ")[1].split(" bpm")[0]), float(out.split("RMSSD ")[1].split(" ms")[0])
+
+
+def _log(path, t, x):
+    np.savetxt(path, np.c_[t, np.clip(np.round(2048 + x * 400), 0, 4095)], fmt="%d", delimiter=",")
+
+
+def test_rr_comes_from_timestamps_and_skips_gaps(tmp_path, capsys):
+    """Losing 40 samples between beats, again and again, must not shorten RR."""
+    from biosig_rig import analyse_log
+    rec = synth_ecg(fs=250, hr=60, secs=60, seed=12, noise_mv=0.0, mains_mv=0.0, wander_mv=0.0)
+    f = tmp_path / "run.csv"
+    t = np.arange(len(rec.x), dtype=np.int64) * 4000
+    keep = np.ones(len(t), bool)
+    for r in rec.r_idx[8::4]:
+        keep[r + 110 : r + 150] = False
+    # What is left to measure: true intervals with no loss in them, from the third beat on (the detector learns first).
+    r = rec.r_idx[2:-1]
+    rr = np.diff(r) / 250
+    whole = np.array([keep[a:b].all() for a, b in zip(r[:-1], r[1:])])
+    hr0 = 60 / np.median(rr[whole])
+    rmssd0 = 1000 * np.sqrt(np.mean(np.diff(rr)[whole[1:] & whole[:-1]] ** 2))
+    _log(f, t[keep], rec.x[keep])
+    analyse_log.main([str(f), "--mode", "ecg", "--fs", "250", "--policy", "none"])
+    out = capsys.readouterr().out
+    hr, rmssd = _hr_rmssd(out)
+    assert abs(hr - hr0) < 0.5 and abs(rmssd - rmssd0) < 5, (hr0, rmssd0, out)
+    n_gaps = int(out.split("'gaps': ")[1].split(",")[0])
+    beats = int(out.split("beats: ")[1].split(" ")[0])
+    assert n_gaps == len(rec.r_idx[8::4])
+    assert int(out.split("), ")[1].split(" ")[0]) <= beats - 1 - n_gaps, "intervals with a gap in them are not used"
+
+
+def test_late_reads_are_jitter_not_gaps():
+    """The firmware stamps the actual read: a read 3 ms late leaves a 7 ms interval but loses nothing."""
+    from biosig_rig import analyse_log
+    t = np.arange(2000, dtype=np.int64) * 4000
+    late = t.copy()
+    late[500] += 3500
+    late[900:903] += [3900, 2500, 600]
+    rows, _ = analyse_log.find_gaps(late, 250.0)
+    assert len(rows) == 0
+    rep = analyse_log.timing_report(late, 250.0)
+    assert rep["gaps"] == 0 and rep["missing_samples_est"] == 0 and rep["jitter_sd_us"] > 50
+    # The same late reads plus 1 and 6 lost samples, one of them right after a late read.
+    keep = np.ones(2000, bool)
+    keep[[501]] = False
+    keep[1200:1206] = False
+    rows, missing = analyse_log.find_gaps(late[keep], 250.0)
+    # 500 is late and 501 lost: the long interval is the one before 500, so the gap is put there.
+    assert rows.tolist() == [499, 1198] and missing.tolist() == [1, 6]
+
+
+def test_log_serial_rejects_truncated_lines(tmp_path, monkeypatch):
+    from biosig_rig import log_serial
+    chunks = [b"S,1000,2048\r\n", b"S,5000\r\n", b"S,9000,\r\n", b"S,13000,20", b"48\r\n", b"S,170S,21000,7\r\n",
+              b"S,25000,1,2\r\n", b"P,29000,100\r\n", b"P,33000,100,200\r\n", b"L,33000,1\r\n", b"#LATE,2\r\n", b"S,37000,20"]
+    clock = iter(range(1000))
+
+    class Port:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def reset_input_buffer(self): pass
+        def readline(self): return chunks.pop(0) if chunks else b""
+
+    monkeypatch.setitem(sys.modules, "serial", type(sys)("serial"))
+    sys.modules["serial"].Serial = Port
+    monkeypatch.setattr(log_serial.time, "time", lambda: next(clock))
+    out = tmp_path / "run.csv"
+    log_serial.main(["--port", "x", "--seconds", "40", "--out", str(out)])
+    assert out.read_text().split() == ["1000,2048", "13000,2048", "33000,100,200"]
+    assert (tmp_path / "run.csv.events").read_text().split() == ["L,33000,1", "#LATE,2"]
+
+
+def test_validate_keeps_the_mitdb_table_when_records_are_not_rerun(tmp_path, monkeypatch):
+    import json
+    committed = Path(__file__).resolve().parents[2] / "validation" / "results.json"
+    old = json.loads(committed.read_text())
+    shutil.copy(committed, tmp_path / "results.json")
+    for name, key in (("check_filters", "filters"), ("ecg_clean", "ecg_clean"), ("ecg_artefacts", "ecg_artefacts"),
+                      ("artefact_sweep", "artefact_sweep"), ("gating_section", "gating"), ("ppg", "ppg"), ("emg", "emg"),
+                      ("emg_artefacts", "emg_artefacts")):
+        monkeypatch.setattr(validate, name, lambda v=old[key]: v)
+
+    validate.main(["--out", str(tmp_path)])
+    assert json.loads((tmp_path / "results.json").read_text())["mitdb"] == old["mitdb"]
+    report = (tmp_path / "report.md").read_text()
+    assert "Not run" not in report and "| 234 | 2749 |" in report and "Kept from an earlier run" in report
+
+    # Rerunning one record replaces only that record.
+    monkeypatch.setattr(validate, "mitdb", lambda d, records: [{**old["mitdb"][0], "record": r, "fp": 7} for r in records])
+    validate.main(["--out", str(tmp_path), "--mitdb-dir", "x", "--records", "101"])
+    res = json.loads((tmp_path / "results.json").read_text())
+    assert [r["record"] for r in res["mitdb"]] == [r["record"] for r in old["mitdb"]]
+    assert [r["record"] for r in res["mitdb"] if r["fp"] == 7 and r["record"] == "101"] == ["101"]
+    assert "101" not in res["mitdb_not_rerun"] and len(res["mitdb_not_rerun"]) == 43
+
+
+_HOST = r"""
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <vector>
+#include "esp_timer.h"
+#define INPUT 0
+#define ADC_11db 0
+static int64_t now_us = 12345;
+static void (*tick)(void*);
+int64_t esp_timer_get_time() { return now_us; }
+void esp_timer_create(const esp_timer_create_args_t* a, esp_timer_handle_t*) { tick = a->callback; }
+static int64_t period = 0, next_tick = 0;
+void esp_timer_start_periodic(esp_timer_handle_t, uint64_t p) { period = p; next_tick = now_us + p; }
+static void advance(int64_t us) { for (now_us += us; next_tick <= now_us; next_tick += period) tick(nullptr); }
+struct {
+  void begin(int) {}
+  void print(const char* s) { fputs(s, stdout); }
+  void print(uint32_t v) { ::printf("%lu", (unsigned long)v); }
+  void println(uint32_t v) { ::printf("%lu\n", (unsigned long)v); }
+  void println(int v) { ::printf("%d\n", v); }
+  void printf(const char* f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
+} Serial;
+void analogReadResolution(int) {}
+void analogSetAttenuation(int) {}
+void pinMode(int, int) {}
+int digitalRead(int) { return 0; }
+static std::vector<int> wave;  // one value per ms
+int analogRead(int) { size_t i = now_us / 1000; return wave[i < wave.size() ? i : wave.size() - 1]; }
+#include "sketch.ino"
+int main(int, char** argv) {
+  FILE* f = fopen(argv[1], "r");
+  int v, stall_every = atoi(argv[2]);
+  while (fscanf(f, "%d", &v) == 1) wave.push_back(v);
+  setup();
+  for (int64_t n = 1; now_us < (int64_t)wave.size() * 1000; n++) {
+    advance(n % 97 == 0 ? 900 : 100);                      // ordinary loop jitter
+    if (stall_every && n % stall_every == 0) advance(3 * period);  // the loop was blocked: ticks are missed
+    loop();
+  }
+}
+"""
+
+
+def _run_sketch(tmp_path, mode, wave, stall):
+    """Output lines of the sketch, run on the host over `wave` (ADC counts, one per ms)."""
+    fw = Path(__file__).resolve().parents[2] / "firmware/arduino/biosig_rig"
+    src = (fw / "biosig_rig.ino").read_text()
+    assert "#define MODE MODE_ECG" in src
+    (tmp_path / "sketch.ino").write_text(src.replace("#define MODE MODE_ECG", f"#define MODE MODE_{mode}"))
+    shutil.copy(fw / "biosig.hpp", tmp_path)
+    (tmp_path / "esp_timer.h").write_text(
+        "#pragma once\n#include <stdint.h>\ntypedef void* esp_timer_handle_t;\n"
+        "struct esp_timer_create_args_t { void (*callback)(void*); const char* name; };\n"
+        "int64_t esp_timer_get_time();\nvoid esp_timer_create(const esp_timer_create_args_t*, esp_timer_handle_t*);\n"
+        "void esp_timer_start_periodic(esp_timer_handle_t, uint64_t);\n")
+    (tmp_path / "host.cpp").write_text(_HOST)
+    exe = tmp_path / "host.exe"
+    subprocess.run(["g++", "-std=c++11", "-O1", "-Wall", "-o", str(exe), str(tmp_path / "host.cpp")], check=True)
+    (tmp_path / "wave.txt").write_text("\n".join(str(int(v)) for v in np.clip(np.round(wave), 0, 4095)))
+    return subprocess.run([str(exe), str(tmp_path / "wave.txt"), str(stall)],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+@pytest.mark.parametrize("mode", ["ECG", "EMG"])
+def test_firmware_indexes_and_timestamps_agree_with_the_log(tmp_path, capsys, mode):
+    """Run the sketch on the host with a fake timer, ADC and serial port, blocking the loop now and then."""
+    from biosig_rig import analyse_log
+    if mode == "ECG":
+        rec = synth_ecg(fs=1000, hr=60, secs=60, seed=12, noise_mv=0.0, mains_mv=0.0, wander_mv=0.0)
+        fs, truth = 250, rec.r_idx / 1000
+        wave = 2048 + rec.x * 400
+    else:
+        fs, truth = 1000, np.array([5.0, 9.0, 14.0])
+        amp = np.full(18 * fs, 8.0)
+        for b in truth:
+            amp[int(b * fs) : int((b + 1) * fs)] = 400.0
+        wave = 2048 + amp * np.random.default_rng(3).standard_normal(len(amp))
+    lines = _run_sketch(tmp_path, mode, wave, 14000 if mode == "ECG" else 5003)
+
+    rows = [ln[2:] for ln in lines if ln.startswith("S,")]
+    t = np.array([int(r.split(",")[0]) for r in rows])
+    missed = sum(int(ln.split(",")[1]) for ln in lines if ln.startswith("#LATE"))
+    gaps, missing = analyse_log.find_gaps(t, fs)
+    assert missed > 0 and missing.sum() == missed
+    assert len(set(np.diff(t))) > 2, "t_us should show the jitter of the actual reads"
+
+    events = [ln.split(",") for ln in lines if ln.startswith("B," if mode == "ECG" else "O,")]
+    at = t[[int(e[1]) for e in events]] / 1e6            # the index is a row of the log
+    near = np.abs(at[:, None] - truth[None, :]).min(axis=1)
+    assert len(at) >= len(truth) - 3 and near.max() < (0.02 if mode == "ECG" else 0.15), near
+    if mode == "ECG":
+        idx = np.array([int(e[1]) for e in events])
+        rr = np.array([float(e[2]) for e in events])[1:]
+        spans = np.diff(np.searchsorted(gaps, idx)) > 0
+        assert spans.any() and (rr[spans] == 0).all()
+        np.testing.assert_allclose(rr[~spans], np.diff(at)[~spans], atol=0.005)
+
+    log = tmp_path / "run.csv"
+    log.write_text("\n".join(rows) + "\n")
+    analyse_log.main([str(log), "--mode", mode.lower(), "--fs", str(fs)])
+    out = capsys.readouterr().out
+    assert f"'missing_samples_est': {missed}" in out
+    if mode == "ECG":
+        assert abs(float(out.split("median ")[1].split(" bpm")[0]) - 60) < 1.5, out
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_firmware_calibrates_emg_while_the_electrodes_drift(tmp_path):
+    n = 14000
+    rest, burst = 8.0, 400.0
+    amp = np.where(np.arange(n) >= 8500, burst, rest)
+    wave = 2048 + amp * np.random.default_rng(3).standard_normal(n) + 100 * np.sin(2 * np.pi * 0.3 * np.arange(n) / 1000)
+    lines = _run_sketch(tmp_path, "EMG", wave, 0)
+    flags = [int(ln.split(",")[2]) for ln in lines if ln.startswith("Q,")]
+    assert set(flags[:8]) == {16}, flags      # every resting window drifts, and nothing else is wrong
+    onsets = [int(ln.split(",")[1]) for ln in lines if ln.startswith("O,")]
+    assert len(onsets) == 1 and 8500 <= onsets[0] < 8560, onsets
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+@pytest.mark.parametrize("drift, mains_to, bursts, want", [
+    (100, 0, [(8300, 200)], [8300]),
+    (300, 0, [(8300, 200)], [8300]),                    # too weak to clear its window's drift flag
+    (300, 0, [(8950, 200)], [8950]),                    # across a window boundary
+    (600, 0, [], []),                                   # clean drift
+    (0, 8000, [(8300, 100), (8700, 100)], [8300, 8700]),  # mains in the window before
+    (0, 9000, [(8400, 150)], []),                       # mains in the same window
+])
+def test_firmware_judges_emg_onsets_by_their_own_window(tmp_path, drift, mains_to, bursts, want):
+    n = 14000
+    i = np.arange(n)
+    amp = np.full(n, 8.0)
+    for b, length in bursts:
+        amp[b : b + length] = 400.0
+    wave = 2048 + amp * np.random.default_rng(3).standard_normal(n) + drift * np.sin(2 * np.pi * 0.3 * i / 1000)
+    wave += 300 * np.sin(2 * np.pi * 50 * i / 1000) * ((i >= 7000) & (i < mains_to))
+    lines = _run_sketch(tmp_path, "EMG", wave, 0)
+    onsets = np.array([int(ln.split(",")[1]) for ln in lines if ln.startswith("O,")])
+    assert len(onsets) == len(want), onsets
+    assert all(0 <= o - w < 60 for o, w in zip(onsets, want)), onsets
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+@pytest.mark.parametrize("kind, start, sent, stands", [
+    ("burst", 6.1, True, True), ("burst", 6.9, True, True),
+    ("mains", 6.1, False, False), ("mains", 6.7, False, False), ("mains", 6.95, False, False),
+    ("rail", 6.1, False, False), ("rail", 6.95, False, False),
+    ("flat", 6.1, True, False), ("flat", 6.7, True, False), ("flat", 6.95, True, False),
+])
+def test_firmware_takes_back_onsets_that_were_artefacts(tmp_path, capsys, kind, start, sent, stands):
+    """The window before is good, and one that starts late does not even flag its own window."""
+    from biosig_rig import analyse_log
+    from biosig_rig.synth import synth_emg_event
+    lines = _run_sketch(tmp_path, "EMG", synth_emg_event(kind, start, 1.5), 0)
+    events = [(i, ln.split(",")) for i, ln in enumerate(lines) if ln[0] in "OV"]
+    assert [e[0] for _, e in events] == (["O", "V"] if sent else []), events
+    if sent:
+        (o, onset), (v, verdict) = events
+        at = int(onset[1])
+        assert 0 <= at - start * 1000 < 60 and verdict[1:] == [str(at), str(int(stands))]
+        rows = [i for i, ln in enumerate(lines) if ln.startswith("S,")]
+        assert rows[at] < o < rows[at + 1] and rows[at + 360] < v < rows[at + 361]
+
+    # Logged and analysed on the host, which finds the same.
+    log = tmp_path / "run.csv"
+    log.write_text("\n".join(ln[2:] for ln in lines if ln.startswith("S,")) + "\n")
+    (tmp_path / "run.csv.events").write_text("\n".join(ln for ln in lines if not ln.startswith("S,")) + "\n")
+    analyse_log.main([str(log), "--mode", "emg", "--fs", "1000"])
+    out = capsys.readouterr().out.splitlines()
+    found = {k: v for k, _, v in (ln.partition(" at s: ") for ln in out) if v}
+    listed = f"[{round(at / 1000, 2)}]" if sent else "[]"
+    want = {"onsets": listed if stands else "[]", "on-device onsets": listed if stands else "[]"}
+    if sent and not stands:
+        want |= {"retracted as artefacts,": listed, "retracted on the device,": listed}
+    assert found == want
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_firmware_can_hold_onsets_until_they_are_confirmed(tmp_path, monkeypatch):
+    from biosig_rig.synth import synth_emg_event
+    read = Path.read_text
+
+    def patched(self, *a, **k):
+        s = read(self, *a, **k)
+        if self.name == "biosig_rig.ino":
+            assert "#define EMG_CONFIRMED_ONSETS_ONLY 0" in s
+            s = s.replace("#define EMG_CONFIRMED_ONSETS_ONLY 0", "#define EMG_CONFIRMED_ONSETS_ONLY 1")
+        return s
+
+    monkeypatch.setattr(Path, "read_text", patched)
+    for kind in ("burst", "flat"):
+        lines = _run_sketch(tmp_path, "EMG", synth_emg_event(kind, 6.7, 1.5), 0)
+        events = [ln.split(",") for ln in lines if ln[0] in "OV"]
+        if kind == "flat":
+            assert events == []
+        else:
+            assert [e[0] for e in events] == ["O", "V"] and events[0][1] == events[1][1] and events[1][2] == "1"
+            rows = [i for i, ln in enumerate(lines) if ln.startswith("S,")]
+            assert lines.index(f"O,{events[0][1]}") > rows[int(events[0][1]) + 360]
+
+
+def test_device_onsets_reads_logs_with_and_without_verdicts():
+    from biosig_rig import analyse_log
+    assert analyse_log.device_onsets("#MODE EMG fs=1000\nQ,0,0\nO,5000\nO,9000\n") == ([], [], [5000, 9000])
+    text = "O,5000\nV,5000,1\nO,7000\nO,6800\nV,6800,0\nV,7000,1\nV,8000,0\nO,90\x0000\nV,12\nO,9900\nL,1,1\n"
+    assert analyse_log.device_onsets(text) == ([5000, 7000], [6800, 8000], [9900])
+
+
+def test_analyse_log_still_lists_onsets_when_every_window_is_flagged(tmp_path, capsys):
+    """Without one good window there is no resting level to check against; the onsets are listed as before, with a warning."""
+    from biosig_rig import analyse_log
+    from biosig_rig.synth import synth_emg_event
+    x = synth_emg_event("burst", 6.2, 0.5) + 60 * np.sin(2 * np.pi * 50 * np.arange(12000) / 1000)
+    f = tmp_path / "hum.csv"
+    np.savetxt(f, np.c_[np.arange(len(x)) * 1000, np.round(x)], fmt="%d", delimiter=",")
+    analyse_log.main([str(f), "--mode", "emg", "--fs", "1000"])
+    out = capsys.readouterr().out
+    assert "WARNING: no window" in out and "onsets at s: [6.2" in out, out

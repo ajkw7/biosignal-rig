@@ -124,3 +124,21 @@ def synth_emg(fs=1000.0, secs=20.0, bursts=((5.0, 1.0), (9.0, 1.5), (14.0, 0.8))
     t = np.arange(n) / fs
     x += 3e-6 * np.sin(2 * np.pi * 50 * t) + 20e-6 * np.sin(2 * np.pi * 0.3 * t)
     return x, [(s, s + d) for s, d in bursts]
+
+
+def synth_emg_event(kind: str, start_s: float, dur_s: float, fs=1000.0, secs=12.0, seed=0) -> np.ndarray:
+    """Resting EMG in ADC counts, as the sketch logs it, with one event: "burst", or an artefact, "mains", "rail" or "flat"."""
+    rng = np.random.default_rng(seed)
+    x = 8.0 * rng.standard_normal(int(fs * secs))
+    i0, i1 = int(start_s * fs), int((start_s + dur_s) * fs)
+    if kind == "burst":
+        x[i0:i1] *= 25.0
+    elif kind == "mains":
+        x[i0:i1] += 300.0 * np.sin(2 * np.pi * 50 * np.arange(i1 - i0) / fs + rng.uniform(0, 6.28))
+    elif kind == "rail":
+        x[i0:i1] = 2100.0
+    elif kind == "flat":
+        x[i0:i1] = -900.0 + 0.3 * rng.standard_normal(i1 - i0)
+    else:
+        raise ValueError(kind)
+    return np.clip(np.round(x + 2048), 0, 4095)

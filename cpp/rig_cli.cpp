@@ -1,7 +1,7 @@
 // Host-side CLI for the C++ port, emitting the same JSON lines as the Rust rig-cli,
 // so python/tests/test_pipeline.py can diff the two implementations across ecg, emg, and ppg.
 //   rig_cli_cpp ecg --fs 360 [--mains 50] [--flat-pp 0.05] [--dump-filtered out.csv] FILE
-//   rig_cli_cpp emg --fs 1000 [--rest 2 --k 5] [--env-out env.csv] FILE
+//   rig_cli_cpp emg --fs 1000 [--rest 2 --k 5] [--onsets raw|checked|confirmed] [--env-out env.csv] FILE
 //   rig_cli_cpp ppg --fs 100 [--finger-min 20000 --cal-a 110 --cal-b 25] FILE
 #include <cmath>
 #include <cstdio>
@@ -62,8 +62,7 @@ int main(int argc, char** argv) {
     const char* dump = arg_s(argc, argv, "--dump-filtered");
     biosig::QualityConfig qc = biosig::QualityConfig::ecg(
         fs, arg_f(argc, argv, "--rail-lo", -1e30f), arg_f(argc, argv, "--rail-hi", 1e30f),
-        arg_f(argc, argv, "--flat-pp", 0.02f));
-    qc.mains_hz = mains;
+        arg_f(argc, argv, "--flat-pp", 0.02f), mains);
     qc.hf_max = arg_f(argc, argv, "--hf-max", qc.hf_max);
     qc.mains_max = arg_f(argc, argv, "--mains-max", qc.mains_max);
     qc.lf_cut = arg_f(argc, argv, "--lf-cut", qc.lf_cut);
@@ -97,20 +96,32 @@ int main(int argc, char** argv) {
     const char* env_out = arg_s(argc, argv, "--env-out");
     biosig::QualityConfig qc = biosig::QualityConfig::emg(
         fs, arg_f(argc, argv, "--rail-lo", -1e30f), arg_f(argc, argv, "--rail-hi", 1e30f),
-        arg_f(argc, argv, "--flat-pp", 0.002f));
-    qc.mains_hz = mains;
+        arg_f(argc, argv, "--flat-pp", 0.002f), mains);
+    const char* onsets = arg_s(argc, argv, "--onsets");
+    if (!onsets) onsets = "raw";
+    bool raw = !strcmp(onsets, "raw"), confirmed = !strcmp(onsets, "confirmed");
+    if (!raw && !confirmed && strcmp(onsets, "checked")) { fprintf(stderr, "error: --onsets must be raw, checked or confirmed\n"); return 2; }
     biosig::QualityMonitor q(qc);
     biosig::EmgProcessor p(fs, mains, arg_f(argc, argv, "--rest", 2.0f), arg_f(argc, argv, "--k", 5.0f));
+    if (!raw) p.check_onsets(qc, 0.0f, confirmed);
+    uint8_t q_flags = 0;
     FILE* ef = env_out ? fopen(env_out, "w") : nullptr;
     uint64_t i = 0;
     while (fgets(line, sizeof line, f)) {
       float v = 0, unused = 0;
       if (!parse_cols(line, col, -1, &v, &unused)) continue;
       biosig::WindowReport w;
-      if (q.push(v, &w)) print_q(w);
-      biosig::EmgOut o = p.push(v);
+      bool done = q.push(v, &w);
+      if (done) { print_q(w); q_flags = w.flags; }
+      biosig::EmgOut o = raw ? p.push(v) : p.push_flagged(v, q_flags);
       if (ef) fprintf(ef, "%.6f,%d\n", o.envelope, o.active ? 1 : 0);
-      if (o.onset) printf("{\"type\":\"onset\",\"index\":%llu}\n", (unsigned long long)i);
+      if (raw && o.onset) printf("{\"type\":\"onset\",\"index\":%llu}\n", (unsigned long long)i);
+      if (!raw && done) p.end_window(q_flags);
+      biosig::OnsetEvent e;
+      while (p.next_event(&e)) {
+        if (e.kind == biosig::OnsetEvent::ONSET) printf("{\"type\":\"onset\",\"index\":%llu,\"emitted_at\":%llu}\n", (unsigned long long)e.at, (unsigned long long)i);
+        else printf("{\"type\":\"verdict\",\"index\":%llu,\"emitted_at\":%llu,\"ok\":%s}\n", (unsigned long long)e.at, (unsigned long long)i, e.kind == biosig::OnsetEvent::CONFIRMED ? "true" : "false");
+      }
       i++;
     }
     if (ef) fclose(ef);

@@ -55,5 +55,14 @@ def beats(events):
     return np.array([e["index"] for e in events if e["type"] == "beat"], dtype=int)
 
 
+def onsets(events):
+    """(standing, retracted) EMG onset indexes in time order, from a run with `onsets="checked"`.
+
+    An onset without a verdict (the recording ended first) stands."""
+    bad = {e["index"] for e in events if e["type"] == "verdict" and not e["ok"]}
+    found = sorted(e["index"] for e in events if e["type"] == "onset")
+    return [i for i in found if i not in bad], [i for i in found if i in bad]
+
+
 def quality(events):
     return [e for e in events if e["type"] == "quality"]

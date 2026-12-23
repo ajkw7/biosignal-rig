@@ -4,13 +4,14 @@
 //!               [--hf-max 0.35] [--mains-max 0.25] [--lf-cut 0.8 --lf-max 0.85]
 //!               [--excursion-k 2.5] [--delay-comp 0.0056] [--col 0] [--dump-filtered out.csv] FILE.csv
 //!   rig-cli emg --fs 1000 [--mains 50] [--rest 2 --k 5] [--flat-pp 0.002]
-//!               [--rail-lo -1e30 --rail-hi 1e30] [--col 0] [--env-out env.csv] FILE.csv
+//!               [--rail-lo -1e30 --rail-hi 1e30] [--onsets raw|checked|confirmed]
+//!               [--col 0] [--env-out env.csv] FILE.csv
 //!   rig-cli ppg --fs 100 [--finger-min 20000] [--cal-a 110 --cal-b 25]
 //!               [--sat-level 262141] [--red-col 0 --ir-col 1] FILE.csv
 //!
 //! Lines whose chosen column(s) do not parse as numbers (headers, comments) are skipped.
 
-use biosig_core::{EcgFilter, EmgProcessor, PulseOx, QrsDetector, QualityConfig, QualityMonitor, WindowReport};
+use biosig_core::{EcgFilter, EmgProcessor, OnsetEvent, PulseOx, QrsDetector, QualityConfig, QualityMonitor, WindowReport};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -42,6 +43,9 @@ emg options:
   --col <idx>           0-based CSV column (default 0)
   --rest <s>            initial rest duration in seconds (default 2)
   --k <val>             onset threshold multiplier (default 5)
+  --onsets raw          every threshold crossing, whatever the signal quality (default)
+  --onsets checked      as the firmware does: onsets at once, then a verdict event for each
+  --onsets confirmed    only onsets that passed the check
   --env-out PATH        write envelope,active CSV to PATH
 
 ppg options:
@@ -64,7 +68,7 @@ fn allowed_opts(mode: &str) -> &'static [&'static str] {
             "fs", "mains", "flat-pp", "rail-lo", "rail-hi", "hf-max", "mains-max",
             "lf-cut", "lf-max", "excursion-k", "delay-comp", "col", "dump-filtered",
         ],
-        "emg" => &["fs", "mains", "flat-pp", "rail-lo", "rail-hi", "rest", "k", "col", "env-out"],
+        "emg" => &["fs", "mains", "flat-pp", "rail-lo", "rail-hi", "rest", "k", "onsets", "col", "env-out"],
         "ppg" => &["fs", "finger-min", "cal-a", "cal-b", "sat-level", "red-col", "ir-col"],
         _ => &[],
     }
@@ -179,8 +183,8 @@ fn run() -> Result<(), String> {
                 a.f("rail-lo", -1e30)?,
                 a.f("rail-hi", 1e30)?,
                 a.f("flat-pp", 0.02)?,
+                mains,
             );
-            qcfg.mains_hz = mains;
             qcfg.hf_max = a.f("hf-max", qcfg.hf_max)?;
             qcfg.mains_max = a.f("mains-max", qcfg.mains_max)?;
             qcfg.lf_cut = a.f("lf-cut", qcfg.lf_cut)?;
@@ -228,15 +232,24 @@ fn run() -> Result<(), String> {
         "emg" => {
             let col = a.u("col", 0)?;
             let mains = a.f("mains", 50.0)?;
-            let mut qcfg = QualityConfig::emg(
+            let qcfg = QualityConfig::emg(
                 fs,
                 a.f("rail-lo", -1e30)?,
                 a.f("rail-hi", 1e30)?,
                 a.f("flat-pp", 0.002)?,
+                mains,
             );
-            qcfg.mains_hz = mains;
             let mut q = QualityMonitor::new(qcfg);
             let mut p = EmgProcessor::new(fs, mains, a.f("rest", 2.0)?, a.f("k", 5.0)?);
+            let raw = match a.opts.get("onsets").map_or("raw", |s| s) {
+                "raw" => true,
+                s @ ("checked" | "confirmed") => {
+                    p.check_onsets(&qcfg, 0.0, s == "confirmed");
+                    false
+                }
+                s => return Err(format!("--onsets must be raw, checked or confirmed (got {s})")),
+            };
+            let mut q_flags = 0;
             let mut env = match a.opts.get("env-out") {
                 Some(p) => Some(BufWriter::new(File::create(p).map_err(|e| e.to_string())?)),
                 None => None,
@@ -245,15 +258,30 @@ fn run() -> Result<(), String> {
             for line in rdr.lines() {
                 let line = line.map_err(|e| e.to_string())?;
                 let Some(v) = parse_line_col1(&line, col) else { continue };
-                if let Some(w) = q.push(v) {
-                    writeln!(out, "{}", q_json(&w)).map_err(|e| e.to_string())?;
+                let w = q.push(v);
+                if let Some(w) = &w {
+                    writeln!(out, "{}", q_json(w)).map_err(|e| e.to_string())?;
+                    q_flags = w.flags;
                 }
-                let o = p.push(v);
+                let o = if raw { p.push(v) } else { p.push_flagged(v, q_flags) };
                 if let Some(d) = env.as_mut() {
                     writeln!(d, "{:.6},{}", o.envelope, o.active as u8).map_err(|e| e.to_string())?;
                 }
-                if o.onset {
+                if raw && o.onset {
                     writeln!(out, "{{\"type\":\"onset\",\"index\":{i}}}").map_err(|e| e.to_string())?;
+                }
+                if !raw && w.is_some() {
+                    p.end_window(q_flags);
+                }
+                while let Some(e) = p.next_event() {
+                    match e {
+                        OnsetEvent::Onset(at) => writeln!(out, "{{\"type\":\"onset\",\"index\":{at},\"emitted_at\":{i}}}"),
+                        OnsetEvent::Confirmed(at) | OnsetEvent::Retracted(at) => {
+                            let ok = e == OnsetEvent::Confirmed(at);
+                            writeln!(out, "{{\"type\":\"verdict\",\"index\":{at},\"emitted_at\":{i},\"ok\":{ok}}}")
+                        }
+                    }
+                    .map_err(|e| e.to_string())?;
                 }
                 i += 1;
             }

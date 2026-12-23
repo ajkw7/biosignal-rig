@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=61"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
 
 [project]
 name = "biosig-rig"
 version = "0.1.0"
 description = "Validation, logging, gating, and calibration tools for DIY biosignal-rig"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 dependencies = [
     "numpy",
     "scipy",
@@ -15,9 +15,8 @@ dependencies = [
     "pyserial",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest"]
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["biosig_rig*"]
+[tool.uv.build-backend]
+module-root = ""

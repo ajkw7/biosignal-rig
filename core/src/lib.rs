@@ -19,6 +19,6 @@ pub mod quality;
 
 pub use biquad::{Biquad, Cascade};
 pub use ecg::{Beat, EcgFilter, QrsDetector};
-pub use emg::{EmgOut, EmgProcessor};
+pub use emg::{EmgOut, EmgProcessor, OnsetEvent};
 pub use ppg::{PulseOx, PulseOxOut};
 pub use quality::{flags, QualityConfig, QualityMonitor, WindowReport};

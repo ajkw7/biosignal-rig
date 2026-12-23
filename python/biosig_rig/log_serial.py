@@ -3,12 +3,22 @@
     python -m biosig_rig.log_serial --port /dev/ttyUSB0 --seconds 120 --out run.csv
 
 Writes only the raw sample lines (S,... or P,...) as `t_us,value[,ir]`; event lines the device
-computed (B/Q/O/E) go to <out>.events so the offline analysis can be compared to the on-device one.
+computed (B/Q/O/V/L/E) go to <out>.events so the offline analysis can be compared to the on-device one.
 """
 from __future__ import annotations
 
 import argparse
 import time
+
+
+FIELDS = {"S": 2, "P": 3}  # t_us,adc and t_us,red,ir
+
+
+def sample_fields(line: str) -> str | None:
+    """The `t_us,value[,ir]` part of a sample line, or None if the line is truncated or corrupt."""
+    tag, _, rest = line.partition(",")
+    parts = rest.split(",")
+    return rest if len(parts) == FIELDS[tag] and all(p.isascii() and p.isdigit() for p in parts) else None
 
 
 def main(argv=None):
@@ -22,18 +32,20 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     n = bad = 0
+    raw = b""
     t_end = time.time() + a.seconds
     with serial.Serial(a.port, a.baud, timeout=1) as s, open(a.out, "w") as f, open(a.out + ".events", "w") as ev:
         s.reset_input_buffer()
         while time.time() < t_end:
-            line = s.readline().decode("ascii", "ignore").strip()
+            raw += s.readline()
+            if not raw.endswith(b"\n"):  # the read timed out inside a line: wait for the rest
+                continue
+            line, raw = raw.decode("ascii", "replace").strip(), b""
             if not line:
                 continue
-            tag, _, rest = line.partition(",")
-            if tag in ("S", "P"):
-                try:
-                    [float(x) for x in rest.split(",")]
-                except ValueError:
+            if line.partition(",")[0] in FIELDS:
+                rest = sample_fields(line)
+                if rest is None:
                     bad += 1  # truncated line from a serial hiccup
                     continue
                 f.write(rest + "\n")

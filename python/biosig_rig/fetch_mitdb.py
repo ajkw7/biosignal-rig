@@ -4,9 +4,9 @@
     python -m biosig_rig.validate --mitdb-dir mitdb --out ../validation
     python -m biosig_rig.tune --mitdb-dir mitdb
 
-Needs internet access to physionet.org (it was NOT reachable from the sandbox this project was built in,
-so this script and the real-data numbers have never been run there). The default list skips the four
-paced-rhythm records (102, 104, 107, 217), as AAMI EC57 does.
+Needs internet access to physionet.org. The default list is a quick subset. It skips the four paced-rhythm
+records (102, 104, 107, 217), as AAMI EC57 does; ``--records`` takes any others, and validation/report.md
+covers all 44 that remain.
 """
 from __future__ import annotations
 
