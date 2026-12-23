@@ -1,9 +1,9 @@
 # make test      everything that can run on a laptop
-# make validate  regenerate validation/report.md
+# make validate  regenerate validation/report.md; MIT-BIH rows are kept unless MITDB_DIR=<dir> [MITDB_RECORDS="100 101"] is given
 .PHONY: build test validate sync clean
 
 CXXFLAGS = -std=c++11 -O2 -Wall -Wextra
-PY ?= python3
+PY ?= uv run python
 
 build:
 	cargo build --release -p biosig-cli
@@ -20,7 +20,7 @@ test: build
 	cd python && $(PY) -m pytest -q tests
 
 validate: build
-	cd python && $(PY) -m biosig_rig.validate --out ../validation
+	cd python && $(PY) -m biosig_rig.validate --out ../validation $(if $(MITDB_DIR),--mitdb-dir $(abspath $(MITDB_DIR)) $(if $(MITDB_RECORDS),--records $(MITDB_RECORDS)))
 
 clean:
 	cargo clean

@@ -38,13 +38,14 @@ pub struct Beat {
     pub index: i64,
     /// Sample index at which the detector emitted the beat (latency = emitted_at - index).
     pub emitted_at: i64,
-    /// RR interval to the previous beat in seconds (0.0 for the first beat).
+    /// RR interval to the previous beat in seconds (0.0 for the first beat, and when samples were lost since the
+    /// previous one).
     pub rr_s: f32,
     /// True if found by the missed-beat search-back rather than the normal threshold.
     pub searchback: bool,
     /// Pearson correlation of this beat's QRS-centred segment with the running template of recent
     /// good beats (1.0 for the first beat). Low values = noise, motion, or a different morphology
-    /// (e.g. an ectopic beat). The beat is emitted `SEG_POST_S` after the R peak so the segment is complete.
+    /// (e.g. an ectopic beat). The beat is emitted at least `SEG_POST_S` after the R peak so the segment is complete.
     pub corr: f32,
 }
 
@@ -52,6 +53,42 @@ pub struct Beat {
 pub const SEG_PRE_S: f32 = 0.12;
 pub const SEG_POST_S: f32 = 0.12;
 const SEG_MAX: usize = 257;
+
+/// Two peaks of the integrated signal whose R peaks are closer than this belong to one (wide) QRS.
+const SAME_QRS_S: f32 = 0.15;
+/// A beat whose band-passed peak is below `WEAK_FRAC` x the median of recent beats may be a P wave. It is held back,
+/// and dropped if a beat `P_WAVE_RATIO` x as large follows within `P_WAVE_S`.
+const WEAK_FRAC: f32 = 0.7;
+const P_WAVE_S: f32 = 0.25;
+const P_WAVE_RATIO: f32 = 1.5;
+
+/// What accepting a beat changes, so that a held beat can be taken back.
+#[derive(Clone, Copy)]
+struct State {
+    spki: f32,
+    npki: f32,
+    thr: f32,
+    last_beat: i64,
+    last_r: i64,
+    /// First sample after the earliest loss since `last_r`.
+    first_gap: Option<i64>,
+    rr: [f32; 8],
+    rr_n: usize,
+    rr_i: usize,
+    last_slope: f32,
+    /// Band-passed R amplitudes of recent beats.
+    amp: [f32; 8],
+    amp_n: usize,
+    amp_i: usize,
+}
+
+/// A pending beat that may be a P wave.
+#[derive(Clone, Copy)]
+struct Held {
+    amp: f32,
+    pk: f32,
+    before: State,
+}
 
 /// Streaming QRS detector. Feed it the output of [`EcgFilter`] (or any baseline-free ECG).
 pub struct QrsDetector {
@@ -72,23 +109,21 @@ pub struct QrsDetector {
     learn_n: i64,
     learn_max: f32,
     learn_sum: f32,
-    spki: f32,
-    npki: f32,
-    thr: f32,
-    last_beat: i64,
-    last_r: i64,
-    rr: [f32; 8],
-    rr_n: usize,
-    rr_i: usize,
-    last_slope: f32,
+    s: State,
+    held: Option<Held>,
+    /// First sample after the latest loss.
+    last_gap: i64,
     cand: Option<(i64, f32)>,
     refractory: i64,
     pre: usize,
     post: usize,
+    hold: usize,
     template: [f32; SEG_MAX],
     have_template: bool,
     low_run: u8,
     pending: Option<Beat>,
+    /// A held beat that the next one has overtaken.
+    released: Option<Beat>,
     comp: i64,
 }
 
@@ -122,23 +157,33 @@ impl QrsDetector {
             learn_n: (2.0 * fs) as i64,
             learn_max: 0.0,
             learn_sum: 0.0,
-            spki: 0.0,
-            npki: 0.0,
-            thr: f32::MAX,
-            last_beat: i64::MIN / 2,
-            last_r: i64::MIN / 2,
-            rr: [0.0; 8],
-            rr_n: 0,
-            rr_i: 0,
-            last_slope: 0.0,
+            s: State {
+                spki: 0.0,
+                npki: 0.0,
+                thr: f32::MAX,
+                last_beat: i64::MIN / 2,
+                last_r: i64::MIN / 2,
+                first_gap: None,
+                rr: [0.0; 8],
+                rr_n: 0,
+                rr_i: 0,
+                last_slope: 0.0,
+                amp: [0.0; 8],
+                amp_n: 0,
+                amp_i: 0,
+            },
+            held: None,
+            last_gap: -1,
             cand: None,
             refractory: (0.2 * fs) as i64,
             pre: ((SEG_PRE_S * fs) as usize).min((SEG_MAX - 1) / 2),
             post: ((SEG_POST_S * fs) as usize).min((SEG_MAX - 1) / 2),
+            hold: (P_WAVE_S * fs) as usize + mwi_len + (0.04 * fs) as usize,
             template: [0.0; SEG_MAX],
             have_template: false,
             low_run: 0,
             pending: None,
+            released: None,
             comp: libm::roundf(ECG_FILTER_DELAY_S * fs) as i64,
         }
     }
@@ -151,14 +196,21 @@ impl QrsDetector {
 
     /// Mean of the recent RR intervals in seconds (None until two beats have been seen).
     pub fn mean_rr(&self) -> Option<f32> {
-        if self.rr_n == 0 {
+        if self.s.rr_n == 0 {
             return None;
         }
-        Some(self.rr[..self.rr_n].iter().sum::<f32>() / self.rr_n as f32)
+        Some(self.s.rr[..self.s.rr_n].iter().sum::<f32>() / self.s.rr_n as f32)
     }
 
     pub fn heart_rate_bpm(&self) -> Option<f32> {
         self.mean_rr().map(|r| 60.0 / r)
+    }
+
+    /// Say that samples were lost just before the next `push`. The interval they fall in comes out too short, so it
+    /// gets `rr_s` = 0 and stays out of [`mean_rr`](Self::mean_rr).
+    pub fn note_lost_samples(&mut self) {
+        self.s.first_gap = self.s.first_gap.or(Some(self.n));
+        self.last_gap = self.n;
     }
 
     fn argmax_abs(&self, ring: &[f32; RING], lo: i64, hi: i64) -> i64 {
@@ -175,6 +227,22 @@ impl QrsDetector {
             i += 1;
         }
         bi
+    }
+
+    /// The R peak behind a peak of the integrated signal (coarse on the band-passed trace, refined on the conditioned
+    /// one), and its band-passed amplitude.
+    fn locate(&self, pk_idx: i64) -> (i64, f32) {
+        let span = self.mwi_len as i64 + (0.04 * self.fs) as i64;
+        let coarse = self.argmax_abs(&self.bpring, pk_idx - span, pk_idx);
+        let r = (0.05 * self.fs) as i64;
+        (self.argmax_abs(&self.xring, coarse - r, coarse + r), fabsf(at(&self.bpring, coarse)))
+    }
+
+    fn median_amp(&self) -> f32 {
+        let mut v = self.s.amp;
+        let v = &mut v[..self.s.amp_n];
+        v.sort_unstable_by(f32::total_cmp);
+        v[v.len() / 2]
     }
 
     /// Zero-mean, unit-norm copy of the conditioned signal around `idx` into `out`; returns false if flat or out of ring range.
@@ -265,28 +333,36 @@ impl QrsDetector {
 
     fn accept(&mut self, pk_idx: i64, pk: f32, searchback: bool) -> Beat {
         let w = if searchback { 0.25 } else { 0.125 };
-        let pk_eff = if !searchback && self.rr_n >= 2 && self.spki > 0.0 {
-            pk.min(4.0 * self.spki)
+        let pk_eff = if !searchback && self.s.rr_n >= 2 && self.s.spki > 0.0 {
+            pk.min(4.0 * self.s.spki)
         } else {
             pk
         };
-        self.spki = w * pk_eff + (1.0 - w) * self.spki;
-        self.thr = self.npki + 0.25 * (self.spki - self.npki);
+        self.s.spki = w * pk_eff + (1.0 - w) * self.s.spki;
+        self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
 
-        // locate the R peak: coarse on the band-passed trace, refined on the conditioned trace
-        let span = self.mwi_len as i64 + (0.04 * self.fs) as i64;
-        let coarse = self.argmax_abs(&self.bpring, pk_idx - span, pk_idx);
-        let r = (0.05 * self.fs) as i64;
-        let idx = self.argmax_abs(&self.xring, coarse - r, coarse + r);
+        let (idx, amp) = self.locate(pk_idx);
+        self.s.amp[self.s.amp_i] = amp;
+        self.s.amp_i = (self.s.amp_i + 1) % self.s.amp.len();
+        if self.s.amp_n < self.s.amp.len() {
+            self.s.amp_n += 1;
+        }
 
         let mut rr_s = 0.0;
-        if self.last_r > i64::MIN / 4 {
-            rr_s = (idx - self.last_r) as f32 / self.fs;
+        let at_r = idx - self.comp; // the index the beat is reported at
+        let lost = self.s.first_gap.is_some_and(|first| first <= at_r);
+        if self.last_gap <= at_r {
+            self.s.first_gap = None;
+        } else if lost {
+            self.s.first_gap = Some(at_r + 1); // the earliest loss after this beat is not known: assume the soonest
+        }
+        if self.s.last_r > i64::MIN / 4 && !lost {
+            rr_s = (idx - self.s.last_r) as f32 / self.fs;
             if rr_s > 0.25 && rr_s < 2.5 {
-                self.rr[self.rr_i] = rr_s;
-                self.rr_i = (self.rr_i + 1) % self.rr.len();
-                if self.rr_n < self.rr.len() {
-                    self.rr_n += 1;
+                self.s.rr[self.s.rr_i] = rr_s;
+                self.s.rr_i = (self.s.rr_i + 1) % self.s.rr.len();
+                if self.s.rr_n < self.s.rr.len() {
+                    self.s.rr_n += 1;
                 }
             }
         }
@@ -297,14 +373,22 @@ impl QrsDetector {
             s = s.max(at(&self.dring, i));
             i += 1;
         }
-        self.last_slope = s;
-        self.last_beat = pk_idx;
-        self.last_r = idx;
+        self.s.last_slope = s;
+        self.s.last_beat = pk_idx;
+        self.s.last_r = idx;
         self.cand = None;
         Beat { index: idx, emitted_at: self.n - 1, rr_s, searchback, corr: 1.0 }
     }
 
-    /// Push one conditioned ECG sample. May return a beat (always delayed by ~0.1–0.3 s).
+    fn finish(&mut self, mut b: Beat) -> Beat {
+        b.corr = self.beat_corr(b.index);
+        b.index = (b.index - self.comp).max(0); // undo the conditioning filter's delay (after corr, which needs the ring index)
+        b.emitted_at = self.n - 1;
+        b
+    }
+
+    /// Push one conditioned ECG sample. May return a beat, ~0.1–0.3 s after its R peak (up to ~0.45 s for one held
+    /// back as a possible P wave).
     pub fn push(&mut self, x: f32) -> Option<Beat> {
         let n = self.n;
         let bp = self.lp.process(self.hp.process(x));
@@ -336,9 +420,9 @@ impl QrsDetector {
             self.learn_max = self.learn_max.max(mwi);
             self.learn_sum += mwi;
             if n == self.learn_n - 1 {
-                self.spki = 0.25 * self.learn_max;
-                self.npki = 0.5 * self.learn_sum / self.learn_n as f32;
-                self.thr = self.npki + 0.25 * (self.spki - self.npki);
+                self.s.spki = 0.25 * self.learn_max;
+                self.s.npki = 0.5 * self.learn_sum / self.learn_n as f32;
+                self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
             }
             self.m2 = self.m1;
             self.m1 = mwi;
@@ -351,30 +435,49 @@ impl QrsDetector {
         if self.m1 > self.m2 && self.m1 >= mwi {
             let pk = self.m1;
             let pk_idx = n - 1;
-            let since = pk_idx - self.last_beat;
+            let since = pk_idx - self.s.last_beat;
             if since > self.refractory {
-                if pk > self.thr {
+                if pk > self.s.thr {
                     let mut is_t = false;
-                    if since < (0.36 * self.fs) as i64 && self.last_slope > 0.0 {
+                    if since < (0.36 * self.fs) as i64 && self.s.last_slope > 0.0 {
                         let mut s = 0.0f32;
                         let mut i = pk_idx - self.mwi_len as i64;
                         while i <= pk_idx {
                             s = s.max(at(&self.dring, i));
                             i += 1;
                         }
-                        is_t = s < 0.5 * self.last_slope;
+                        is_t = s < 0.5 * self.s.last_slope;
                     }
                     if is_t {
-                        self.npki = 0.125 * pk + 0.875 * self.npki;
-                        self.thr = self.npki + 0.25 * (self.spki - self.npki);
+                        self.s.npki = 0.125 * pk + 0.875 * self.s.npki;
+                        self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
                     } else {
-                        self.pending = Some(self.accept(pk_idx, pk, false));
-                        accepted = true;
+                        let (r_idx, amp) = self.locate(pk_idx);
+                        let p_wave = self.held.filter(|h| {
+                            self.pending.is_some()
+                                && amp > P_WAVE_RATIO * h.amp
+                                && r_idx - self.s.last_r < (P_WAVE_S * self.fs) as i64
+                        });
+                        if let Some(h) = p_wave {
+                            // the held beat was a P wave: forget it, and count its peak as noise
+                            let gap = self.s.first_gap;
+                            self.s = h.before;
+                            self.s.first_gap = self.s.first_gap.or(gap);
+                            self.s.npki = 0.125 * h.pk + 0.875 * self.s.npki;
+                            self.pending = None;
+                        }
+                        if p_wave.is_some() || r_idx - self.s.last_r >= (SAME_QRS_S * self.fs) as i64 {
+                            self.released = self.pending;
+                            let weak = self.s.amp_n < 4 || amp < WEAK_FRAC * self.median_amp();
+                            self.held = weak.then_some(Held { amp, pk, before: self.s });
+                            self.pending = Some(self.accept(pk_idx, pk, false));
+                            accepted = true;
+                        }
                     }
                 } else {
-                    self.npki = 0.125 * pk + 0.875 * self.npki;
-                    self.thr = self.npki + 0.25 * (self.spki - self.npki);
-                    if pk > 0.5 * self.thr && self.cand.is_none_or(|(_, v)| pk > v) {
+                    self.s.npki = 0.125 * pk + 0.875 * self.s.npki;
+                    self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
+                    if pk > 0.5 * self.s.thr && self.cand.is_none_or(|(_, v)| pk > v) {
                         self.cand = Some((pk_idx, pk));
                     }
                 }
@@ -386,30 +489,36 @@ impl QrsDetector {
             if let (Some(rr), Some((ci, cv))) = (self.mean_rr(), self.cand) {
                 let span = self.mwi_len as i64 + (0.04 * self.fs) as i64;
                 let max_age = (RING as i64) - span - (self.pre as i64) - 4;
-                if (n - self.last_beat) as f32 > 1.66 * rr * self.fs && cv > 0.5 * self.thr && (self.n - ci) < max_age {
-                    self.pending = Some(self.accept(ci, cv, true));
-                    accepted = true;
+                if (n - self.s.last_beat) as f32 > 1.66 * rr * self.fs && cv > 0.5 * self.s.thr && (self.n - ci) < max_age {
+                    if self.locate(ci).0 - self.s.last_r >= (SAME_QRS_S * self.fs) as i64 {
+                        self.pending = Some(self.accept(ci, cv, true));
+                        self.held = None;
+                        accepted = true;
+                    } else {
+                        self.cand = None;
+                    }
                 }
             }
         }
         // threshold decay if no beat has been accepted for a long time (e.g. after a giant motion spike)
-        if !accepted && self.pending.is_none() && self.last_beat > i64::MIN / 4 {
+        if !accepted && self.pending.is_none() && self.s.last_beat > i64::MIN / 4 {
             let timeout = ((2.5 * self.mean_rr().unwrap_or(1.2) * self.fs) as i64).max((3.0 * self.fs) as i64);
             let step = ((0.5 * self.fs) as i64).max(1);
-            let since_last = n - self.last_beat;
+            let since_last = n - self.s.last_beat;
             if since_last > timeout && since_last % step == 0 {
-                self.spki *= 0.75;
-                self.thr = self.npki + 0.25 * (self.spki - self.npki);
+                self.s.spki *= 0.75;
+                self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
             }
         }
-        // release a pending beat once its post-R segment (plus ±2 lag samples) has been received
-        if let Some(mut b) = self.pending {
-            if self.n > b.index + self.post as i64 + 2 {
+        // release a pending beat once its post-R segment (plus ±2 lag samples) has been received, or, if it is held,
+        // once no larger beat can follow it within P_WAVE_S
+        if let Some(b) = self.released.take() {
+            out = Some(self.finish(b));
+        } else if let Some(b) = self.pending {
+            let wait = if self.held.is_some() { self.hold } else { self.post + 2 };
+            if self.n > b.index + wait as i64 {
                 self.pending = None;
-                b.corr = self.beat_corr(b.index);
-                b.index = (b.index - self.comp).max(0); // undo the conditioning filter's delay (after corr, which needs the ring index)
-                b.emitted_at = self.n - 1;
-                out = Some(b);
+                out = Some(self.finish(b));
             }
         }
         self.m2 = self.m1;
@@ -500,6 +609,80 @@ pub(crate) mod tests {
         let beats: Vec<_> = x.iter().filter_map(|&v| d.push(f.process(v))).collect();
         let (_tp, fnn, fp) = score(&beats, &truth, fs, 3.0);
         assert!(fnn <= 2 && fp <= 2, "fn {fnn} fp {fp}");
+    }
+
+    #[test]
+    fn intervals_with_lost_samples_stay_out_of_the_rr_average() {
+        // 60 bpm, losing 40 samples between beats, in every other interval: those come out at 0.84 s.
+        let fs = 250.0;
+        let (x, truth) = synth(fs, 40.0, 60.0);
+        let lost = |i: usize| truth.iter().step_by(2).any(|&r| (i as i64) >= r + 110 && (i as i64) < r + 150);
+        for note in [true, false] {
+            let mut f = EcgFilter::new(fs, 50.0);
+            let mut d = QrsDetector::new(fs);
+            let mut beats = Vec::new();
+            for i in 0..x.len() {
+                if lost(i) {
+                    continue;
+                }
+                if note && i > 0 && lost(i - 1) {
+                    d.note_lost_samples();
+                }
+                beats.extend(d.push(f.process(x[i])));
+            }
+            let short = beats[1..].iter().filter(|b| b.rr_s > 0.0 && b.rr_s < 0.95).count();
+            let bpm = d.heart_rate_bpm().unwrap();
+            if note {
+                assert!(short == 0 && beats[1..].iter().filter(|b| b.rr_s == 0.0).count() > 10);
+                assert!(beats[1..].iter().filter(|b| b.rr_s > 0.95).count() > 10);
+                assert!((bpm - 60.0).abs() < 1.0, "{bpm}");
+            } else {
+                assert!(short > 10 && bpm > 63.0, "the losses should matter: {short} {bpm}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_qrs_is_one_beat() {
+        // Every fourth beat is replaced by a slow biphasic one whose two flanks make separate integrated peaks.
+        let fs = 360.0;
+        let (mut x, truth) = synth(fs, 60.0, 60.0);
+        for &r in truth.iter().skip(4).step_by(4) {
+            let r = r as usize;
+            for i in r - 110..r + 110 {
+                let t = (i as f32 - r as f32) / fs;
+                x[i] = 1.6 * libm::expf(-t * t / (2.0 * 0.04 * 0.04)) - 1.4 * libm::expf(-(t - 0.1) * (t - 0.1) / (2.0 * 0.04 * 0.04));
+            }
+        }
+        let mut f = EcgFilter::new(fs, 50.0);
+        let mut d = QrsDetector::new(fs);
+        let beats: Vec<_> = x.iter().filter_map(|&v| d.push(f.process(v))).collect();
+        let close = beats.windows(2).filter(|w| w[1].index - w[0].index < (0.3 * fs) as i64).count();
+        assert!(close == 0 && beats.len() <= truth.len(), "{close} pairs, {} beats of {}", beats.len(), truth.len());
+        assert!(beats.windows(2).all(|w| w[1].emitted_at > w[0].emitted_at));
+    }
+
+    #[test]
+    fn a_tall_p_wave_is_not_a_beat() {
+        // Beats of varying height with sharp P waves 0.21 s before them, some of which pass the threshold.
+        let fs = 360.0;
+        let (mut x, truth) = synth(fs, 60.0, 60.0);
+        for (k, &r) in truth.iter().enumerate() {
+            let r = r as usize;
+            let g = if k % 3 == 0 { 0.6 } else { 1.0 };
+            for i in r - 60..(r + 60).min(x.len()) {
+                x[i] *= g;
+            }
+            for i in r.saturating_sub(110)..r - 40 {
+                let t = (i as f32 - r as f32) / fs + 0.21;
+                x[i] += 0.28 * libm::expf(-t * t / (2.0 * 0.012 * 0.012));
+            }
+        }
+        let mut f = EcgFilter::new(fs, 50.0);
+        let mut d = QrsDetector::new(fs);
+        let beats: Vec<_> = x.iter().filter_map(|&v| d.push(f.process(v))).collect();
+        let (tp, fnn, fp) = score(&beats, &truth, fs, 3.0);
+        assert!(fnn == 0 && fp == 0, "tp {tp} fn {fnn} fp {fp}");
     }
 
     #[test]

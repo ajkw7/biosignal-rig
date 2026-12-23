@@ -44,7 +44,8 @@ pub struct QualityConfig {
 
 impl QualityConfig {
     /// Preset for ECG in millivolts or ADC counts (set the rails for your ADC).
-    pub fn ecg(fs: f32, rail_lo: f32, rail_hi: f32, flat_pp: f32) -> Self {
+    /// `mains_hz` must be the value given to `EcgFilter::new`.
+    pub fn ecg(fs: f32, rail_lo: f32, rail_hi: f32, flat_pp: f32, mains_hz: f32) -> Self {
         QualityConfig {
             fs,
             window: fs as usize,
@@ -55,14 +56,15 @@ impl QualityConfig {
             hf_max: 0.35,
             lf_cut: 0.8,
             lf_max: 0.85,
-            mains_hz: 50.0,
+            mains_hz,
             mains_max: 0.25,
             excursion_k: 2.5,
         }
     }
 
     /// Preset for surface EMG (needs fs >= ~500 Hz to be meaningful).
-    pub fn emg(fs: f32, rail_lo: f32, rail_hi: f32, flat_pp: f32) -> Self {
+    /// `mains_hz` must be the value given to `EmgProcessor::new`.
+    pub fn emg(fs: f32, rail_lo: f32, rail_hi: f32, flat_pp: f32, mains_hz: f32) -> Self {
         QualityConfig {
             fs,
             window: fs as usize,
@@ -73,7 +75,7 @@ impl QualityConfig {
             hf_max: f32::INFINITY,
             lf_cut: 10.0,
             lf_max: 0.6,
-            mains_hz: 50.0,
+            mains_hz,
             mains_max: 0.35,
             excursion_k: f32::INFINITY,
         }
@@ -289,7 +291,7 @@ mod tests {
     }
 
     fn cfg() -> QualityConfig {
-        QualityConfig::ecg(250.0, -2.0, 2.0, 0.05)
+        QualityConfig::ecg(250.0, -2.0, 2.0, 0.05, 50.0)
     }
 
     #[test]
@@ -302,6 +304,17 @@ mod tests {
     fn clean_slow_signal_is_good() {
         let r = run(cfg(), |i| sinf(2.0 * core::f32::consts::PI * 1.2 * i as f32 / 250.0), 5);
         assert!(r.iter().all(|w| w.is_good()), "{:?}", r);
+    }
+
+    #[test]
+    fn mains_check_uses_the_configured_frequency() {
+        let pickup = |i: usize| (2.0 * core::f32::consts::PI * 60.0 * i as f32 / 1000.0).sin();
+        for preset in [QualityConfig::ecg, QualityConfig::emg] {
+            for hz in [50.0, 60.0] {
+                let r = run(preset(1000.0, -9.0, 9.0, 0.01, hz), pickup, 2);
+                assert!(r.iter().all(|w| (w.flags & flags::MAINS != 0) == (hz == 60.0)), "{hz} {r:?}");
+            }
+        }
     }
 
     #[test]
@@ -328,8 +341,8 @@ mod tests {
 
     #[test]
     fn dc_offset_invariance_on_adc_counts() {
-        let mut q0 = QualityMonitor::new(QualityConfig::ecg(250.0, -2.0, 2.0, 0.05));
-        let mut q1 = QualityMonitor::new(QualityConfig::ecg(250.0, 5.0, 4090.0, 0.05));
+        let mut q0 = QualityMonitor::new(QualityConfig::ecg(250.0, -2.0, 2.0, 0.05, 50.0));
+        let mut q1 = QualityMonitor::new(QualityConfig::ecg(250.0, 5.0, 4090.0, 0.05, 50.0));
         let mut r0 = std::vec::Vec::new();
         let mut r1 = std::vec::Vec::new();
         for i in 0..1000 {

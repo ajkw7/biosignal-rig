@@ -8,6 +8,7 @@ Sections
   ecg_art   artefact rejection: window flags vs injected artefacts, and the effect of gating beats
   ppg       HR and SpO2 round trip on synthetic red/IR
   emg       onset timing on synthetic bursts
+  emg_art   onsets reported, taken back and left standing for bursts and artefacts that start after a good window
   mitdb     (optional) real MIT-BIH records with cardiologist annotations, if you supply them
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ from scipy import signal
 
 from . import gating, rustcli, tune
 from .metrics import beat_scores, window_mask
-from .synth import Artefact, synth_ecg, synth_emg, synth_ppg
+from .synth import Artefact, synth_ecg, synth_emg, synth_emg_event, synth_ppg
 
 
 # ---------------------------------------------------------------- filters ------------------
@@ -225,6 +226,32 @@ def emg(fs=1000.0):
     return rows
 
 
+def emg_artefacts(fs=1000.0, starts=20):
+    """One event per recording, starting at `starts` places in a quality window, as the firmware reports it."""
+    rows = []
+    for kind, durs in (("burst", (0.1, 0.3, 1.2)), ("mains", (0.3, 1.0, 2.5)), ("rail", (0.2, 1.0, 2.5)), ("flat", (0.3, 1.0, 2.5))):
+        r = {"kind": kind, "events": 0, "unchecked": 0, "at_once": 0, "retracted": 0, "standing": 0}
+        delay = []
+        for dur in durs:
+            for k in range(starts):
+                at = 6.0 + (k + 0.5) / starts
+                x = synth_emg_event(kind, at, dur, fs=fs, seed=k) - 2048
+                kw = dict(fs=fs, flat_pp=4, rail_lo=5 - 2048, rail_hi=4090 - 2048)
+                r["unchecked"] += len([e for e in rustcli.run("emg", x, **kw) if e["type"] == "onset"])
+                ev = rustcli.run("emg", x, onsets="checked", **kw)
+                standing, retracted = rustcli.onsets(ev)
+                shown = [e for e in ev if e["type"] == "onset"]
+                r["events"] += 1
+                r["at_once"] += sum(e["emitted_at"] == e["index"] for e in shown)
+                r["retracted"] += len(retracted)
+                r["standing"] += len(standing)
+                delay += [1000 * (e["emitted_at"] / fs - at) for e in shown if e["index"] in standing]
+        r["delay_ms_median"] = float(np.median(delay)) if delay else None
+        r["delay_ms_max"] = float(np.max(delay)) if delay else None
+        rows.append(r)
+    return rows
+
+
 # ---------------------------------------------------------------- MIT-BIH (optional) --------
 BEAT_SYMBOLS = set("NLRBAaJSVrFejnE/fQ")
 
@@ -238,15 +265,50 @@ def load_wfdb_record(path: str, record: str):
     return rec.p_signal[:, 0], np.asarray(ann.sample)[keep], float(rec.fs)
 
 
+def flutter_segments(symbols, samples) -> list[tuple[float, float]]:
+    """(first, last) sample of each ventricular flutter/fibrillation episode, from its `[` and `]` annotations.
+
+    Single beats are not annotated inside one, so there is nothing to score detections against. AAMI EC57 leaves
+    these episodes out of beat-by-beat comparison. One that is never closed runs to the end of the record.
+    """
+    out, start = [], None
+    for sym, i in zip(symbols, samples):
+        if sym == "[" and start is None:
+            start = int(i)
+        elif sym == "]" and start is not None:
+            out.append((start, int(i)))
+            start = None
+    if start is not None:
+        out.append((start, np.inf))
+    return out
+
+
+def load_flutter_segments(path: str, record: str):
+    import wfdb
+    ann = wfdb.rdann(str(Path(path) / record), "atr")
+    return flutter_segments(ann.symbol, ann.sample)
+
+
 def mitdb(path: str, records):
     rows = []
     for r in records:
         x, truth, fs = load_wfdb_record(path, r)
         ev = rustcli.run("ecg", x, fs=fs, flat_pp=0.05)
-        s = beat_scores(truth, rustcli.beats(ev), fs)
+        flutter = load_flutter_segments(path, r)
+        s = beat_scores(truth, rustcli.beats(ev), fs, exclude=flutter)
+        flutter_s = sum(min(b, len(x) - 1) - a for a, b in flutter) / fs
         flagged = sum(1 for w in rustcli.quality(ev) if w["flags"])
-        rows.append({"record": r, "fs": fs, **s, "windows_flagged": flagged, "windows": len(rustcli.quality(ev))})
+        rows.append({"record": r, "fs": fs, **s, "flutter_excluded_s": flutter_s, "windows_flagged": flagged, "windows": len(rustcli.quality(ev))})
     return rows
+
+
+def keep_earlier_mitdb(out: Path, rows: list) -> tuple[list, list]:
+    """Add the records of the results already in `out` that were not run this time. Returns (rows, kept names)."""
+    path = out / "results.json"
+    earlier = json.loads(path.read_text()).get("mitdb", []) if path.exists() else []
+    done = {r["record"] for r in rows}
+    kept = [r for r in earlier if r["record"] not in done]
+    return sorted(rows + kept, key=lambda r: r["record"]), [r["record"] for r in kept]
 
 
 # ---------------------------------------------------------------- driver -------------------
@@ -306,8 +368,20 @@ def to_md(res: dict) -> str:
           f"Onset error: median {np.median(on):.0f} ms, max {np.max(on):.0f} ms over {len(on)}/{len(em)} bursts detected. "
           f"Offset error: median {np.median(of):.0f} ms, max {np.max(of):.0f} ms. "
           f"Spurious onsets: {sum(r.get('spurious_onsets', 0) for r in res['emg'])}.", ""]
+    L += ["### Onset check (one event per recording, after a good quality window)", "",
+          "`unchecked` counts threshold crossings. The rest is what the firmware sends: onsets at once, then a verdict 0.36 s after each.", "",
+          "| event | recordings | unchecked | at once | retracted | standing | report after start, median / max ms |", "|---|---|---|---|---|---|---|"]
+    for r in res["emg_artefacts"]:
+        delay = "-" if r["delay_ms_median"] is None else f"{r['delay_ms_median']:.0f} / {r['delay_ms_max']:.0f}"
+        L.append(f"| {r['kind']} | {r['events']} | {r['unchecked']} | {r['at_once']} | {r['retracted']} | {r['standing']} | {delay} |")
+    L += [""]
     if "mitdb" in res:
-        L += ["## MIT-BIH (real data)", "", "| record | beats | Se | PPV | FP | FN | windows flagged |", "|---|---|---|---|---|---|---|"]
+        L += ["## MIT-BIH (real data)", ""]
+        if res.get("mitdb_not_rerun"):
+            L += [f"Kept from an earlier run, not repeated with this one: {', '.join(res['mitdb_not_rerun'])}.", ""]
+        L += [f"Ventricular flutter, excluded from scoring as in AAMI EC57: record {r['record']}, {r['flutter_excluded_s']:.0f} s."
+              for r in res["mitdb"] if r.get("flutter_excluded_s")] + [""]
+        L += ["| record | beats | Se | PPV | FP | FN | windows flagged |", "|---|---|---|---|---|---|---|"]
         for r in res["mitdb"]:
             L.append(f"| {r['record']} | {r['n_truth']} | {r['sensitivity']:.4f} | {r['ppv']:.4f} | {r['fp']} | {r['fn']} | {r['windows_flagged']}/{r['windows']} |")
     else:
@@ -321,10 +395,12 @@ def main(argv=None):
     ap.add_argument("--records", nargs="*", default=["100", "101", "103", "105", "106", "108", "109", "111", "112", "113"])
     ap.add_argument("--out", default="validation")
     a = ap.parse_args(argv)
-    res = {"filters": check_filters(), "ecg_clean": ecg_clean(), "ecg_artefacts": ecg_artefacts(), "artefact_sweep": artefact_sweep(), "gating": gating_section(), "ppg": ppg(), "emg": emg()}
-    if a.mitdb_dir:
-        res["mitdb"] = mitdb(a.mitdb_dir, a.records)
+    res = {"filters": check_filters(), "ecg_clean": ecg_clean(), "ecg_artefacts": ecg_artefacts(), "artefact_sweep": artefact_sweep(), "gating": gating_section(), "ppg": ppg(), "emg": emg(), "emg_artefacts": emg_artefacts()}
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    rows, kept = keep_earlier_mitdb(out, mitdb(a.mitdb_dir, a.records) if a.mitdb_dir else [])
+    if rows:
+        res["mitdb"] = rows
+        res["mitdb_not_rerun"] = kept
     (out / "results.json").write_text(json.dumps(res, indent=1, default=float))
     (out / "report.md").write_text(to_md(res))
     print(to_md(res))
