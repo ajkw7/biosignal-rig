@@ -107,8 +107,6 @@ Onset error: median 29 ms, max 31 ms over 15/15 bursts detected. Offset error: m
 
 ## MIT-BIH (real data)
 
-Kept from an earlier run, not repeated with this one: 100, 101, 103, 105, 106, 108, 109, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 200, 201, 202, 203, 205, 207, 208, 209, 210, 212, 213, 214, 215, 219, 220, 221, 222, 223, 228, 230, 231, 232, 233, 234.
-
 Ventricular flutter, excluded from scoring as in AAMI EC57: record 207, 143 s.
 
 | record | beats | Se | PPV | FP | FN | windows flagged |

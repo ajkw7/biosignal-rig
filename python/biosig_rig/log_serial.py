@@ -4,6 +4,8 @@
 
 Writes only the raw sample lines (S,... or P,...) as `t_us,value[,ir]`; event lines the device
 computed (B/Q/O/V/L/E) go to <out>.events so the offline analysis can be compared to the on-device one.
+Their sample indexes count from when the board started, not from the first logged row, so every Q line, which the
+sketch sends right after the last sample of its window, follows a `#ROW,<rows logged so far>` line.
 """
 from __future__ import annotations
 
@@ -51,6 +53,8 @@ def main(argv=None):
                 f.write(rest + "\n")
                 n += 1
             else:
+                if line.startswith("Q,"):
+                    ev.write(f"#ROW,{n}\n")
                 ev.write(line + "\n")
     print(f"{n} samples, {bad} corrupt lines dropped -> {a.out}")
 

@@ -220,11 +220,13 @@ class QrsDetector {
         }
       }
     }
-    if (!accepted && !has_pending && s.last_beat > INT64_MIN / 4) {
+    // Threshold decay without beats, counted from the end of the learning phase before the first one: a spike in there
+    // sets the threshold too high.
+    if (!accepted && !has_pending) {
       float mr = mean_rr();
       int64_t timeout = imax((int64_t)(2.5f * (mr > 0 ? mr : 1.2f) * fs), (int64_t)(3.0f * fs));
       int64_t step = imax((int64_t)(0.5f * fs), 1);
-      int64_t since_last = n - s.last_beat;
+      int64_t since_last = n - imax(s.last_beat, learn_n);
       if (since_last > timeout && since_last % step == 0) {
         s.spki *= 0.75f;
         s.thr = s.npki + 0.25f * (s.spki - s.npki);
@@ -856,6 +858,7 @@ class PulseOx {
       int64_t gap = nn - 1 - last_peak;
       if (a1 > thr && (float)gap > 0.3f * fs) {
         if ((float)gap <= 2.0f * fs) {
+          if (ints_n == 0) ints_i = 0;  // history restarted: estimate() reads from the front
           ints[ints_i] = (float)gap / fs;
           ints_i = (ints_i + 1) % 5;
           if (ints_n < 5) ints_n++;

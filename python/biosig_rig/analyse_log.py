@@ -126,6 +126,30 @@ def device_onsets(text: str) -> tuple[list[int], list[int], list[int]]:
             [i for i in sorted(found) if i not in verdict])
 
 
+def device_rows(text: str, win: int):
+    """Function from the sketch's sample index to the row of the log, or None if the log does not tell.
+
+    The two differ by the samples sent before logging began or lost on the way. `log_serial` writes `#ROW,<rows so far>`
+    before each `Q,<window start>,<flags>` line. Older logs lack it; their rows are known only if they start with the
+    first window."""
+    anchors, first_q, rows = [], None, None
+    for line in text.splitlines():
+        parts = line.strip().split(",")
+        if parts[0] == "Q" and len(parts) == 3 and parts[1].isdecimal() and int(parts[1]) % win == 0:
+            start = int(parts[1])
+            first_q = start if first_q is None else first_q
+            if rows:
+                anchors.append((start + win, start + win - rows))  # (samples so far, samples missing from the log)
+        rows = int(parts[1]) if parts[0] == "#ROW" and len(parts) == 2 and parts[1].isdecimal() else None
+    if not anchors:
+        return None if first_q else lambda i: i
+
+    def row(i: int) -> int:
+        return i - next((missing for sent, missing in reversed(anchors) if sent <= i), anchors[0][1])
+
+    return row
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("log")
@@ -222,17 +246,26 @@ def main(argv=None):
             print(f"HR (gated): median {60 / np.median(rr):.1f} bpm; RMSSD {rmssd_str}")
     else:
         def times(idx):
-            return [round(float(t[i] - t[0]) / 1e6, 2) for i in idx if i < len(t)]
+            return [round(float(t[i] - t[0]) / 1e6, 2) for i in idx if 0 <= i < len(t)]
 
         standing, retracted = rustcli.onsets(ev)
         print("onsets at s:", times(standing))
         if retracted:
             print("retracted as artefacts, at s:", times(retracted))
         if events:
-            confirmed, retracted, unchecked = device_onsets(Path(events).read_text(encoding="utf-8", errors="ignore"))
-            print("on-device onsets at s:", times(sorted(confirmed + unchecked)))
+            text = Path(events).read_text(encoding="utf-8", errors="ignore")
+            confirmed, retracted, unchecked = device_onsets(text)
+            row = device_rows(text, win)
+            if row is None:
+                print("NOTE: logging began after the board started, and this log does not say how long after; on-device "
+                      "times are counted from the start of the board.")
+
+            def device_times(idx):
+                return [round(i / a.fs, 2) for i in idx] if row is None else times(map(row, idx))
+
+            print("on-device onsets at s:", device_times(sorted(confirmed + unchecked)))
             if retracted:
-                print("retracted on the device, at s:", times(retracted))
+                print("retracted on the device, at s:", device_times(retracted))
 
 
 if __name__ == "__main__":

@@ -500,11 +500,12 @@ impl QrsDetector {
                 }
             }
         }
-        // threshold decay if no beat has been accepted for a long time (e.g. after a giant motion spike)
-        if !accepted && self.pending.is_none() && self.s.last_beat > i64::MIN / 4 {
+        // threshold decay if no beat has been accepted for a long time (e.g. after a giant motion spike), counted from
+        // the end of the learning phase before the first beat, since a spike in there sets the threshold too high
+        if !accepted && self.pending.is_none() {
             let timeout = ((2.5 * self.mean_rr().unwrap_or(1.2) * self.fs) as i64).max((3.0 * self.fs) as i64);
             let step = ((0.5 * self.fs) as i64).max(1);
-            let since_last = n - self.s.last_beat;
+            let since_last = n - self.s.last_beat.max(self.learn_n);
             if since_last > timeout && since_last % step == 0 {
                 self.s.spki *= 0.75;
                 self.s.thr = self.s.npki + 0.25 * (self.s.spki - self.s.npki);
@@ -572,6 +573,22 @@ pub(crate) mod tests {
             assert!(fnn <= 1 && fp <= 1, "fs {fs} hr {hr}: tp {tp} fn {fnn} fp {fp}");
             let bpm = d.heart_rate_bpm().unwrap();
             assert!((bpm - hr).abs() < 2.0, "hr {hr} got {bpm}");
+        }
+    }
+
+    #[test]
+    fn recovers_from_an_artefact_in_the_learning_phase() {
+        let fs = 250.0;
+        for (from, to) in [(0.0, 0.5), (1.0, 1.3)] {
+            let (mut x, truth) = synth(fs, 60.0, 70.0);
+            for v in &mut x[(from * fs) as usize..(to * fs) as usize] {
+                *v = 7.0; // the rail, for a QRS of 300 counts
+            }
+            let mut f = EcgFilter::new(fs, 50.0);
+            let mut d = QrsDetector::new(fs);
+            let beats: Vec<_> = x.iter().filter_map(|&v| d.push(f.process(v))).collect();
+            let (_, fnn, fp) = score(&beats, &truth, fs, 12.0);
+            assert!(fnn == 0 && fp == 0, "artefact at {from} s: fn {fnn} fp {fp}");
         }
     }
 

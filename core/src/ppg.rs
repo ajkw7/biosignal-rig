@@ -170,6 +170,9 @@ impl PulseOx {
             let gap = n - 1 - self.last_peak;
             if self.a1 > thr && gap as f32 > 0.3 * self.fs {
                 if gap as f32 <= 2.0 * self.fs {
+                    if self.ints_n == 0 {
+                        self.ints_i = 0; // history restarted: estimate() reads from the front
+                    }
                     self.ints[self.ints_i] = gap as f32 / self.fs;
                     self.ints_i = (self.ints_i + 1) % self.ints.len();
                     self.ints_n = (self.ints_n + 1).min(self.ints.len());
@@ -310,6 +313,27 @@ mod tests {
         assert_eq!(e.flags, 0, "{:?}", e);
         assert!((e.hr_bpm.unwrap() - 75.0).abs() < 2.0, "{:?}", e);
         assert!((e.spo2.unwrap() - 97.5).abs() < 1.5, "{:?}", e);
+    }
+
+    #[test]
+    fn reattached_finger_never_shows_the_previous_heart_rate() {
+        let fs = 100.0;
+        for secs in [11.0, 12.0, 13.0, 14.0, 15.0] {
+            let mut p = PulseOx::new(fs, 20_000.0);
+            feed(&mut p, secs, fs, 1.25, 0.5, 100_000.0); // 75 bpm
+            assert!((p.estimate().hr_bpm.unwrap() - 75.0).abs() < 2.0);
+            feed(&mut p, 6.0, fs, 1.25, 0.5, 500.0);
+            let mut seen = 0;
+            for i in 0..(15.0 * fs) as usize {
+                let ph = sinf(2.0 * core::f32::consts::PI * i as f32 / fs); // 60 bpm
+                p.push(90_000.0 * (1.0 + 0.01 * ph), 100_000.0 * (1.0 + 0.02 * ph));
+                if let Some(hr) = p.estimate().hr_bpm {
+                    assert!((hr - 60.0).abs() < 4.0, "{hr} bpm at {} s after {secs} s", i as f32 / fs);
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0);
+        }
     }
 
     #[test]

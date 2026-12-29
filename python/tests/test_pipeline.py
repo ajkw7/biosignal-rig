@@ -448,7 +448,7 @@ def test_late_reads_are_jitter_not_gaps():
 def test_log_serial_rejects_truncated_lines(tmp_path, monkeypatch):
     from biosig_rig import log_serial
     chunks = [b"S,1000,2048\r\n", b"S,5000\r\n", b"S,9000,\r\n", b"S,13000,20", b"48\r\n", b"S,170S,21000,7\r\n",
-              b"S,25000,1,2\r\n", b"P,29000,100\r\n", b"P,33000,100,200\r\n", b"L,33000,1\r\n", b"#LATE,2\r\n", b"S,37000,20"]
+              b"S,25000,1,2\r\n", b"P,29000,100\r\n", b"P,33000,100,200\r\n", b"L,33000,1\r\n", b"Q,250,0\r\n", b"#LATE,2\r\n", b"S,37000,20"]
     clock = iter(range(1000))
 
     class Port:
@@ -464,7 +464,7 @@ def test_log_serial_rejects_truncated_lines(tmp_path, monkeypatch):
     out = tmp_path / "run.csv"
     log_serial.main(["--port", "x", "--seconds", "40", "--out", str(out)])
     assert out.read_text().split() == ["1000,2048", "13000,2048", "33000,100,200"]
-    assert (tmp_path / "run.csv.events").read_text().split() == ["L,33000,1", "#LATE,2"]
+    assert (tmp_path / "run.csv.events").read_text().split() == ["L,33000,1", "#ROW,3", "Q,250,0", "#LATE,2"]
 
 
 def test_validate_keeps_the_mitdb_table_when_records_are_not_rerun(tmp_path, monkeypatch):
@@ -701,6 +701,79 @@ def test_device_onsets_reads_logs_with_and_without_verdicts():
     assert analyse_log.device_onsets("#MODE EMG fs=1000\nQ,0,0\nO,5000\nO,9000\n") == ([], [], [5000, 9000])
     text = "O,5000\nV,5000,1\nO,7000\nO,6800\nV,6800,0\nV,7000,1\nV,8000,0\nO,90\x0000\nV,12\nO,9900\nL,1,1\n"
     assert analyse_log.device_onsets(text) == ([5000, 7000], [6800, 8000], [9900])
+
+
+def test_on_device_onsets_are_placed_in_a_log_that_starts_late(tmp_path, capsys):
+    """Logging starts 8.3 s after the board did and loses 5 lines later on."""
+    from biosig_rig import analyse_log
+    fs, late, bursts = 1000, 8300, (2.0, 12.0)
+    amp = np.full(20 * fs, 8.0)
+    for b in bursts:
+        amp[int(b * fs) : int((b + 1) * fs)] = 400.0
+    x = np.round(2048 + amp * np.random.default_rng(3).standard_normal(len(amp)))
+    lost = range(7000, 7005)
+    rows, marked, plain = [], [], []
+    for i, v in enumerate(x):
+        if i not in lost:
+            rows.append(f"{(late + i) * 1000 + 300000},{int(v)}")
+        sent = late + i + 1
+        if sent % fs == 0:
+            marked.append(f"#ROW,{len(rows)}")
+            for ev in (marked, plain):
+                ev.append(f"Q,{sent - fs},0")
+        if i in (2050, 12050):
+            for ev in (marked, plain):
+                ev.append(f"O,{sent - 1}")
+    log = tmp_path / "run.csv"
+    log.write_text("\n".join(rows) + "\n")
+    events = tmp_path / "run.csv.events"
+
+    events.write_text("\n".join(marked) + "\n")
+    analyse_log.main([str(log), "--mode", "emg", "--fs", "1000"])
+    out = capsys.readouterr().out
+    assert "on-device onsets at s: [2.05, 12.05]" in out and "NOTE" not in out, out
+
+    # A log from before the #ROW lines cannot place them, and says so.
+    events.write_text("\n".join(plain) + "\n")
+    analyse_log.main([str(log), "--mode", "emg", "--fs", "1000"])
+    out = capsys.readouterr().out
+    assert "NOTE: logging began after" in out and "on-device onsets at s: [10.35, 20.35]" in out, out
+
+
+@pytest.mark.skipif(not CPP.exists(), reason="build cpp/rig_cli_cpp first")
+@pytest.mark.parametrize("start, stop", [(0.0, 0.5), (1.0, 1.3), (5.0, 5.3)])
+def test_early_artefact_does_not_silence_the_beat_detector(tmp_path, start, stop):
+    import json
+    fs = 250.0
+    rec = synth_ecg(fs=fs, hr=70, secs=60, seed=4, noise_mv=0.02)
+    x = rec.x * 300
+    x[int(start * fs) : int(stop * fs)] = 2047
+    f = tmp_path / "x.csv"
+    np.savetxt(f, x, fmt="%.9g")
+    found = rustcli.beats(rustcli.run("ecg", x, fs=fs, mains=50.0, flat_pp=6))
+    out = subprocess.run([str(CPP), "ecg", "--fs", "250", "--mains", "50", "--flat-pp", "6", str(f)],
+                         capture_output=True, text=True, check=True).stdout
+    cpp = [e["index"] for e in map(json.loads, out.splitlines()) if e["type"] == "beat"]
+    assert list(found) == cpp
+    late = rec.r_idx[rec.r_idx > 12 * fs]
+    assert beat_scores(late, found[found > 12 * fs - 20], fs)["sensitivity"] > 0.98
+
+
+@pytest.mark.skipif(not CPP.exists(), reason="build cpp/rig_cli_cpp first")
+def test_reattached_finger_shows_only_the_new_heart_rate(tmp_path):
+    import json
+    from biosig_rig.synth import synth_ppg
+    for secs in (20.0, 21.0, 22.0, 23.0):
+        parts = [synth_ppg(fs=100.0, secs=secs, hr=75.0, spo2=96.0, seed=1), synth_ppg(fs=100.0, secs=6.0, dc_ir=300.0, seed=2),
+                 synth_ppg(fs=100.0, secs=15.0, hr=60.0, spo2=96.0, seed=3)]
+        ppg = np.c_[np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])]
+        f = tmp_path / "ppg.csv"
+        np.savetxt(f, ppg, delimiter=",", fmt="%.9g")
+        out = subprocess.run([str(CPP), "ppg", "--fs", "100", str(f)], capture_output=True, text=True, check=True).stdout
+        for ev in (rustcli.run("ppg", ppg, fs=100.0), [json.loads(ln) for ln in out.splitlines() if ln.strip()]):
+            hr = [e["hr_bpm"] for e in ev if e["type"] == "estimate"][int(secs) + 6 :]
+            hr = [h for h in hr if h is not None]
+            assert hr and all(abs(h - 60) < 6 for h in hr), (secs, hr)
 
 
 def test_analyse_log_still_lists_onsets_when_every_window_is_flagged(tmp_path, capsys):
